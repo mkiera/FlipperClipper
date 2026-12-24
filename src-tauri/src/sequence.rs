@@ -28,13 +28,15 @@ pub struct ClipPiece {
     pub end: f64,
 }
 
-/// A clip with the audio track count its file was probed to have.
+/// A clip with what its file was probed to have.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedClip {
     pub path: String,
     pub start: f64,
     pub end: f64,
     pub audio_tracks: usize,
+    /// Width over height of one stored pixel. 1 for square pixels.
+    pub sample_aspect: f64,
 }
 
 impl PlannedClip {
@@ -56,6 +58,28 @@ impl Canvas {
         let even = |v: i64| (v.max(2) / 2) * 2;
         let fps = if fps.is_finite() && fps > 0.0 { fps.min(240.0) } else { 30.0 };
         Self { width: even(width), height: even(height), fps }
+    }
+}
+
+/// The frame with square pixels, grown on the short axis so no detail is lost. A joined
+/// timeline has one pixel shape, so a clip stored with stretched pixels is laid out as it
+/// plays. sequence.ts squareSize makes the same choice.
+pub fn square_size(width: i64, height: i64, sample_aspect: f64) -> (i64, i64) {
+    if sample_aspect >= 1.0 {
+        ((width as f64 * sample_aspect).round() as i64, height)
+    } else {
+        (width, (height as f64 / sample_aspect).round() as i64)
+    }
+}
+
+/// The same growth as a filter, for the one clip in many that needs it.
+fn square_filter(sample_aspect: f64) -> String {
+    if (sample_aspect - 1.0).abs() < 1e-9 {
+        String::new()
+    } else if sample_aspect > 1.0 {
+        format!("scale=iw*{}:ih,", fmt_rate(sample_aspect))
+    } else {
+        format!("scale=iw:ih*{},", fmt_rate(1.0 / sample_aspect))
     }
 }
 
@@ -142,7 +166,8 @@ pub fn graph(clips: &[PlannedClip], canvas: Option<Canvas>, tracks: &[usize]) ->
         if let Some(c) = canvas {
             // Fitted inside the canvas and centred on black, the way a player letterboxes it.
             stages.push(format!(
-                "[{i}:v:0]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}]",
+                "[{i}:v:0]{square}scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}]",
+                square = square_filter(clip.sample_aspect),
                 w = c.width,
                 h = c.height,
                 fps = fmt_rate(c.fps),
@@ -190,7 +215,7 @@ mod tests {
     use super::*;
 
     fn clip(path: &str, start: f64, end: f64, tracks: usize) -> PlannedClip {
-        PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks }
+        PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks, sample_aspect: 1.0 }
     }
 
     #[test]
@@ -232,6 +257,17 @@ mod tests {
         assert!(g.contains("fps=60.0,format=yuv420p[v1]"));
         assert!(g.contains("[1:a:0]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=end=3.000,asetpts=N/SR/TB[a1_0]"));
         assert!(g.ends_with("[v0][a0_0][v1][a1_0]concat=n=2:v=1:a=1[sv][sa0]"));
+    }
+
+    #[test]
+    fn a_clip_with_stretched_pixels_is_laid_out_as_it_plays() {
+        assert_eq!(square_size(720, 576, 64.0 / 45.0), (1024, 576));
+        assert_eq!(square_size(576, 720, 45.0 / 64.0), (576, 1024));
+        assert_eq!(square_size(1920, 1080, 1.0), (1920, 1080));
+        let dvd = PlannedClip { sample_aspect: 64.0 / 45.0, ..clip("dvd.vob", 0.0, 2.0, 0) };
+        let g = graph(&[dvd, clip("b.mp4", 0.0, 1.0, 0)], Some(Canvas::new(1920, 1080, 25.0)), &[]);
+        assert!(g.contains("[0:v:0]scale=iw*1.422222:ih,scale=1920:1080:force_original_aspect_ratio=decrease"), "{g}");
+        assert!(g.contains("[1:v:0]scale=1920:1080:"), "{g}");
     }
 
     #[test]

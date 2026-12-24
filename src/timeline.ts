@@ -1,4 +1,4 @@
-import { edit, patchEdit, subscribe, ui } from './state';
+import { edit, openedFiles, patchEdit, subscribe, ui } from './state';
 import { beginScrub, currentTime, endScrub, onTime, pause, seek } from './player';
 
 type Drag = 'in' | 'out' | 'scrub';
@@ -21,7 +21,7 @@ let grabOffset = 0;
 let renderedStrip: string[] | null = null;
 
 let zoom = 1;
-let zoomedMedia: unknown = null;
+let zoomedFile = 0;
 
 function el<T extends HTMLElement>(id: string): T {
   const found = document.getElementById(id);
@@ -124,7 +124,7 @@ function centreOn(t: number): void {
   scroll.scrollLeft = pixelAt(t) - scroll.clientWidth / 2;
 }
 
-function resetZoom(): void {
+export function resetZoom(): void {
   zoom = 1;
   track.style.width = '100%';
   scroll.scrollLeft = 0;
@@ -210,8 +210,9 @@ function render(): void {
   const media = edit.media;
   track.classList.toggle('empty', media === null);
 
-  if (media !== zoomedMedia) {
-    zoomedMedia = media;
+  // Per opened file, not per timeline: a split or a removal keeps the zoom it was made at.
+  if (openedFiles !== zoomedFile) {
+    zoomedFile = openedFiles;
     resetZoom();
   }
 

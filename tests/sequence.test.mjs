@@ -23,7 +23,8 @@ async function sequence() {
   const context = vm.createContext({});
   const ramp = await load('ramp', context, {});
   const types = await load('types', context, { './ramp': ramp });
-  const seq = await load('sequence', context, { './types': types });
+  const redact = await load('redact', context, {});
+  const seq = await load('sequence', context, { './types': types, './ramp': ramp, './redact': redact });
   return seq.namespace;
 }
 
@@ -37,6 +38,7 @@ function media(path, duration, tracks = 1) {
     height: 1080,
     fps: 60,
     rotation: 0,
+    sampleAspect: 1,
     hasAudio: tracks > 0,
     videoCodec: 'h264',
     audioCodec: tracks > 0 ? 'aac' : null,
@@ -242,4 +244,84 @@ test('two frames of the same area pick the same one in either order', async () =
   const other = s.timelineMedia(s.moveClip(clips, 1, 0));
   assert.deepEqual([one.width, one.height, one.fps], [1920, 1080, 60]);
   assert.deepEqual([other.width, other.height, other.fps], [1920, 1080, 60]);
+});
+
+test('removing the clip a trim edge is in keeps the rest of the trim', async () => {
+  const s = await sequence();
+  const C = media('C:\\clips\\c.mp4', 8);
+  const before = [whole(A, 1), whole(B, 2), whole(C, 3)];
+  const removed = (inPoint, outPoint) => {
+    const { inPoint: a, outPoint: b } = s.remapEdit({ clips: before, inPoint, outPoint, ramp: [], effects: effects() }, s.removeClip(before, 1));
+    return [a, b];
+  };
+  // a is 0-10, b 10-16 and c 16-24. Without b, c starts at 10.
+  assert.deepEqual(removed(12, 20), [10, 14], 'what was trimmed off a stays off');
+  assert.deepEqual(removed(3, 14), [3, 10], 'what was trimmed off c stays off');
+  assert.deepEqual(removed(11, 15), [0, 18], 'a trim wholly inside b has nothing left to keep');
+});
+
+test('speed points a removed clip brings together stay far enough apart to export', async () => {
+  const s = await sequence();
+  const before = [whole(A, 1), whole(B, 2), whole(media('C:\\clips\\c.mp4', 8), 3)];
+  const ramp = [{ t: 9.9999, speed: 2 }, { t: 16.0001, speed: 3 }, { t: 20, speed: 1 }];
+  const moved = s.remapEdit({ clips: before, inPoint: 0, outPoint: 24, ramp, effects: effects() }, s.removeClip(before, 1));
+  assert.deepEqual(plain(moved.ramp.map((p) => p.speed)), [2, 1]);
+});
+
+function framed(region, crop = null, keys = [], on = {}) {
+  const fx = effects();
+  fx.on = { ...fx.on, distortion: false, ...on };
+  fx.settings.redact.items = [{ id: 1, on: true, region, keys }];
+  fx.settings.distortion = { cx: 960, cy: 540, r: 500 };
+  return { crop, effects: fx };
+}
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-9, `${a} is not ${b}`);
+
+test('a larger frame of the same shape scales the crop and leaves the redactions on it', async () => {
+  const s = await sequence();
+  const region = { x: 0.25, y: 0.5, w: 0.25, h: 0.25 };
+  const before = framed(region, { x: 640, y: 0, w: 640, h: 720 });
+  const after = s.remapFrame(before, { width: 1280, height: 720 }, { width: 1920, height: 1080 });
+  assert.deepEqual(plain(after.crop), { x: 960, y: 0, w: 960, h: 1080 });
+  for (const key of ['x', 'y', 'w', 'h']) near(after.effects.settings.redact.items[0].region[key], region[key]);
+  near(after.effects.settings.distortion.r, 750);
+  // And back again when the larger clip goes.
+  const back = s.remapFrame(after, { width: 1920, height: 1080 }, { width: 1280, height: 720 });
+  assert.deepEqual(plain(back.crop), before.crop);
+});
+
+test('a frame of another shape keeps every redaction and its keyframes over the same picture', async () => {
+  const s = await sequence();
+  const tall = { width: 1080, height: 1920 };
+  const wide = { width: 1920, height: 1080 };
+  const region = { x: 0.5, y: 0.25, w: 0.2, h: 0.1 };
+  const after = s.remapFrame(framed(region, null, [{ t: 1, on: true, ...region }]), tall, wide);
+  // The tall picture is 607.5 wide in the wide frame, from 656.25.
+  const item = after.effects.settings.redact.items[0];
+  for (const r of [item.region, item.keys[0]]) {
+    near(r.x, (656.25 + 0.5 * 607.5) / 1920);
+    near(r.w, (0.2 * 607.5) / 1920);
+    near(r.y, 0.25);
+    near(r.h, 0.1);
+  }
+  assert.equal(item.keys[0].t, 1);
+  const back = s.remapFrame(after, wide, tall).effects.settings.redact.items[0].region;
+  for (const key of ['x', 'y', 'w', 'h']) near(back[key], region[key]);
+});
+
+test('under Distortion the redactions stay put, and a crop left outside the new frame goes', async () => {
+  const s = await sequence();
+  const region = { x: 0.5, y: 0.25, w: 0.2, h: 0.1 };
+  const warped = s.remapFrame(framed(region, null, [], { distortion: true }), { width: 1080, height: 1920 }, { width: 1920, height: 1080 });
+  assert.deepEqual(plain(warped.effects.settings.redact.items[0].region), region);
+  const gone = s.remapFrame(framed(region, { x: 0, y: 0, w: 300, h: 1080 }), { width: 1920, height: 1080 }, { width: 720, height: 1280 });
+  assert.equal(gone.crop, null, 'it held only the bar beside the tall clip');
+});
+
+test('a clip with stretched pixels takes the frame it plays at', async () => {
+  const s = await sequence();
+  const dvd = { ...media('C:\\clips\\dvd.vob', 5), width: 720, height: 576, sampleAspect: 64 / 45 };
+  const half = [{ id: 1, media: dvd, start: 0, end: 2 }, { id: 2, media: dvd, start: 3, end: 5 }];
+  const timeline = s.timelineMedia(half);
+  assert.deepEqual([timeline.width, timeline.height, timeline.sampleAspect], [1024, 576, 1]);
 });

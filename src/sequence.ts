@@ -6,6 +6,8 @@
  * DOM-free, so the tests can run it.
  */
 
+import { RAMP_EPSILON } from './ramp';
+import { clampRegion } from './redact';
 import {
   CLIP_EPSILON,
   isPlainClips,
@@ -14,6 +16,9 @@ import {
   type EditState,
   type EffectsState,
   type MediaInfo,
+  type Rect,
+  type RedactItem,
+  type RedactRegion,
 } from './types';
 
 /** Past this the export command line gets too long for Windows. */
@@ -89,12 +94,16 @@ export function timelineMedia(clips: Clip[]): MediaInfo | null {
     (best, clip) => (clip.media.audioTracks.length > best.audioTracks.length ? clip.media : best),
     frame,
   );
+  const square = squareSize(frame);
   const sizeBytes = clips.reduce((sum, clip) => {
     const share = clip.media.duration > 0 ? clipLength(clip) / clip.media.duration : 0;
     return sum + clip.media.sizeBytes * share;
   }, 0);
   return {
     ...frame,
+    width: square.width,
+    height: square.height,
+    sampleAspect: 1,
     // The first clip names the export and picks its default format.
     path: clips[0].media.path,
     duration: totalDuration(clips),
@@ -105,10 +114,23 @@ export function timelineMedia(clips: Clip[]): MediaInfo | null {
   };
 }
 
+/** The frame with square pixels, grown on the short axis so no detail is lost. A joined
+ *  timeline has one pixel shape, so a clip stored with stretched pixels is laid out as it
+ *  plays. sequence.rs square_size makes the same choice. */
+export function squareSize(media: Pick<MediaInfo, 'width' | 'height' | 'sampleAspect'>): Size {
+  const aspect = media.sampleAspect || 1;
+  return aspect >= 1
+    ? { width: Math.round(media.width * aspect), height: media.height }
+    : { width: media.width, height: Math.round(media.height / aspect) };
+}
+
 /** Larger area wins, then the wider frame, the higher rate and the path, so the choice does
  *  not depend on the order of the clips. sysutil.rs plan_clips makes the same choice. */
 function biggerFrame(a: MediaInfo, b: MediaInfo): boolean {
-  const keys = (m: MediaInfo): [number, number, number] => [m.width * m.height, m.width, m.fps];
+  const keys = (m: MediaInfo): [number, number, number] => {
+    const { width, height } = squareSize(m);
+    return [width * height, width, m.fps];
+  };
   const [ka, kb] = [keys(a), keys(b)];
   for (let i = 0; i < ka.length; i += 1) if (ka[i] !== kb[i]) return ka[i] > kb[i];
   return a.path < b.path;
@@ -197,6 +219,22 @@ export function remapTime(before: Clip[], after: Clip[], t: number, atEnd = fals
   return timelineTime(after, index, local);
 }
 
+/** A trim edge after the clips changed. When the clip it was in is gone, the edge goes to the
+ *  nearest footage still on the timeline inside the trim, so what was trimmed away stays away. */
+function remapEdge(before: Clip[], after: Clip[], t: number, atEnd: boolean): number | null {
+  const direct = remapTime(before, after, t, atEnd);
+  const hit = locate(before, t, atEnd);
+  if (direct !== null || !hit) return direct;
+  const starts = clipStarts(before);
+  const step = atEnd ? -1 : 1;
+  for (let i = hit.index + step; i >= 0 && i < before.length; i += step) {
+    const edge = atEnd ? starts[i] + clipLength(before[i]) : starts[i];
+    const moved = remapTime(before, after, edge, atEnd);
+    if (moved !== null) return moved;
+  }
+  return null;
+}
+
 type Timed = { t: number };
 
 function remapKeys<T extends Timed>(before: Clip[], after: Clip[], keys: T[]): T[] {
@@ -206,6 +244,15 @@ function remapKeys<T extends Timed>(before: Clip[], after: Clip[], keys: T[]): T
     if (t !== null) moved.push({ ...key, t });
   }
   return moved.sort((a, b) => a.t - b.t);
+}
+
+/** Points that a removed clip brought closer together than export.rs accepts: the later goes. */
+function apart<T extends Timed>(keys: T[]): T[] {
+  const kept: T[] = [];
+  for (const key of keys) {
+    if (kept.length === 0 || key.t - kept[kept.length - 1].t >= RAMP_EPSILON * 2) kept.push(key);
+  }
+  return kept;
 }
 
 function remapEffects(before: Clip[], after: Clip[], effects: EffectsState): EffectsState {
@@ -246,8 +293,8 @@ export function remapEdit(
   let inPoint = 0;
   let outPoint = newTotal;
   if (!whole) {
-    const mappedIn = remapTime(before, after, state.inPoint) ?? 0;
-    const mappedOut = remapTime(before, after, state.outPoint, true) ?? newTotal;
+    const mappedIn = remapEdge(before, after, state.inPoint, false) ?? 0;
+    const mappedOut = remapEdge(before, after, state.outPoint, true) ?? newTotal;
     // A reorder can carry the out point ahead of the in point; the whole timeline is the
     // only range that still means something then.
     if (mappedOut - mappedIn > MIN_CLIP_SECONDS / 2) {
@@ -258,9 +305,105 @@ export function remapEdit(
   return {
     inPoint,
     outPoint,
-    ramp: state.ramp.length > 0 ? remapKeys(before, after, state.ramp) : state.ramp,
+    ramp: state.ramp.length > 0 ? apart(remapKeys(before, after, state.ramp)) : state.ramp,
     effects: remapEffects(before, after, state.effects),
   };
+}
+
+export interface Size {
+  width: number;
+  height: number;
+}
+
+/** Where a picture of one size sits in a frame it is fitted inside, centred with bars. */
+export function fitInside(picture: Size, frame: Size): Rect {
+  const scale = Math.min(frame.width / picture.width, frame.height / picture.height);
+  const w = picture.width * scale;
+  const h = picture.height * scale;
+  return { x: (frame.width - w) / 2, y: (frame.height - h) / 2, w, h };
+}
+
+/** Maps a rectangle of the old frame onto the new one, following the picture it was drawn on:
+ *  the smaller of the two frames is the one fitted inside the other. */
+function frameMapper(from: Size, to: Size): (r: Rect) => Rect {
+  const [areaFrom, areaTo] = [from.width * from.height, to.width * to.height];
+  const grows = areaTo !== areaFrom ? areaTo > areaFrom : to.width > from.width;
+  const inner = grows ? fitInside(from, to) : fitInside(to, from);
+  const kx = grows ? inner.w / from.width : to.width / inner.w;
+  const ky = grows ? inner.h / from.height : to.height / inner.h;
+  const ox = grows ? inner.x : -inner.x * kx;
+  const oy = grows ? inner.y : -inner.y * ky;
+  return (r) => ({ x: r.x * kx + ox, y: r.y * ky + oy, w: r.w * kx, h: r.h * ky });
+}
+
+function cutTo(r: Rect, frame: Rect): Rect | null {
+  const x = Math.max(r.x, frame.x);
+  const y = Math.max(r.y, frame.y);
+  const w = Math.min(r.x + r.w, frame.x + frame.w) - x;
+  const h = Math.min(r.y + r.h, frame.y + frame.h) - y;
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
+}
+
+/** The smallest crop kept when the frame changes, as crop.ts allows by hand. */
+const MIN_CROP = 16;
+
+/**
+ * The crop, the lens circle and the redactions carried onto a timeline whose frame has another
+ * size, so they stay on the same part of the picture. Both sizes are of the turned frame.
+ */
+export function remapFrame(
+  state: Pick<EditState, 'crop' | 'effects'>,
+  from: Size,
+  to: Size,
+): Pick<EditState, 'crop' | 'effects'> {
+  const { crop, effects } = state;
+  if (from.width === to.width && from.height === to.height) return { crop, effects };
+  if (Math.min(from.width, from.height, to.width, to.height) <= 0) return { crop, effects };
+  const map = frameMapper(from, to);
+  const whole = { x: 0, y: 0, w: to.width, h: to.height };
+
+  const cut = crop ? cutTo(map(crop), whole) : null;
+  let next = cut && cut.w >= MIN_CROP && cut.h >= MIN_CROP
+    ? { x: Math.round(cut.x), y: Math.round(cut.y), w: Math.round(cut.w), h: Math.round(cut.h) }
+    : null;
+  if (next && next.x <= 1 && next.y <= 1 && next.w >= to.width - 1 && next.h >= to.height - 1) next = null;
+
+  const settings = { ...effects.settings };
+  const lens = settings.distortion;
+  if (lens && lens.r > 0) {
+    const circle = map({ x: lens.cx - lens.r, y: lens.cy - lens.r, w: lens.r * 2, h: lens.r * 2 });
+    settings.distortion = { ...lens, cx: circle.x + circle.w / 2, cy: circle.y + circle.h / 2, r: circle.w / 2 };
+  }
+
+  // A redaction is held in fractions of the frame it was drawn on: the crop when there is one.
+  // Under Distortion that is the effect's own output, which does not change here.
+  if (settings.redact && !effects.on.distortion) {
+    const oldBase = crop ?? { x: 0, y: 0, w: from.width, h: from.height };
+    const newBase = next ?? whole;
+    const carry = <T extends RedactRegion>(r: T): T => {
+      const placed = map({
+        x: oldBase.x + r.x * oldBase.w,
+        y: oldBase.y + r.y * oldBase.h,
+        w: r.w * oldBase.w,
+        h: r.h * oldBase.h,
+      });
+      const seen = cutTo(placed, newBase) ?? placed;
+      const region = clampRegion({
+        x: (seen.x - newBase.x) / newBase.w,
+        y: (seen.y - newBase.y) / newBase.h,
+        w: seen.w / newBase.w,
+        h: seen.h / newBase.h,
+      });
+      return { ...r, ...region };
+    };
+    const items = settings.redact.items.map((item): RedactItem => ({
+      ...item,
+      region: carry(item.region),
+      keys: item.keys.map(carry),
+    }));
+    settings.redact = { ...settings.redact, items };
+  }
+  return { crop: next, effects: { ...effects, settings } };
 }
 
 export function fileName(path: string): string {

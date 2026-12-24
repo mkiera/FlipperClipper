@@ -19,6 +19,8 @@ export interface MediaInfo {
   height: number;
   fps: number;
   rotation: number;
+  /** Width over height of one stored pixel, as shown. 1 for square pixels. */
+  sampleAspect: number;
   hasAudio: boolean;
   videoCodec: string;
   audioCodec: string | null;

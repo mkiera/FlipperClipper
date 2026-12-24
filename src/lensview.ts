@@ -2,7 +2,7 @@
 // camera model the export hands to v360, aimed by dragging and zoomed by scrolling while its
 // row is open, and the fisheye's lens circle fitted on the source picture.
 
-import { contentBox } from './crop';
+import { contentBox, pictureInFrame } from './crop';
 import { withSetting } from './effects';
 import {
   aimAt,
@@ -163,8 +163,9 @@ function findCircleOnShow(orientation: Orientation): Pick<LensState, 'cx' | 'cy'
   }
   const found = findLensCircle(luma, w, h);
   if (!found) return null;
-  const kx = media.width / w, ky = media.height / h;
-  const [cx, cy] = rawToTurned(found.cx * kx, found.cy * ky, orientation, media.width, media.height);
+  const picture = pictureInFrame();
+  const kx = picture.w / w, ky = picture.h / h;
+  const [cx, cy] = rawToTurned(picture.x + found.cx * kx, picture.y + found.cy * ky, orientation, media.width, media.height);
   return { cx, cy, r: (found.r * (kx + ky)) / 2 };
 }
 
@@ -421,7 +422,7 @@ void main() { uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); gl_Position = vec4(p,
 const FRAGMENT = `precision highp float;
 uniform sampler2D tex; uniform mat3 rot; uniform vec2 outHalf; uniform float rise; uniform int outType;
 uniform int inType; uniform vec3 circle; uniform vec2 frame; uniform float halfFov; uniform int projection;
-uniform vec2 inTan; uniform vec3 toRawU; uniform vec3 toRawV;
+uniform vec2 inTan; uniform vec3 toRawU; uniform vec3 toRawV; uniform vec4 picture;
 varying vec2 uv;
 const float PI = 3.14159265;
 vec3 polar(float th, float ph) { return vec3(sin(th) * cos(ph), sin(th) * sin(ph), cos(th)); }
@@ -458,10 +459,13 @@ void main() {
   }
   if (t.x < 0.0 || t.y < 0.0 || t.x > 1.0 || t.y > 1.0) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
   vec2 raw = vec2(dot(toRawU, vec3(t, 1.0)), dot(toRawV, vec3(t, 1.0)));
+  // The clip on show inside a joined timeline's frame, with the bars the export gives it.
+  raw = (raw - picture.xy) / picture.zw;
+  if (min(raw.x, raw.y) < -0.0001 || max(raw.x, raw.y) > 1.0001) { gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0); return; }
   gl_FragColor = texture2D(tex, raw);
 }`;
 
-const UNIFORMS = ['tex', 'rot', 'outHalf', 'rise', 'outType', 'inType', 'circle', 'frame', 'halfFov', 'projection', 'inTan', 'toRawU', 'toRawV'];
+const UNIFORMS = ['tex', 'rot', 'outHalf', 'rise', 'outType', 'inType', 'circle', 'frame', 'halfFov', 'projection', 'inTan', 'toRawU', 'toRawV', 'picture'];
 
 function setupGl(): void {
   gl = canvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
@@ -584,5 +588,8 @@ function draw(): void {
   const raw = toRaw();
   gl.uniform3f(uniforms.toRawU, ...raw.u);
   gl.uniform3f(uniforms.toRawV, ...raw.v);
+  const frameW = edit.media?.width || 1, frameH = edit.media?.height || 1;
+  const picture = pictureInFrame();
+  gl.uniform4f(uniforms.picture, picture.x / frameW, picture.y / frameH, picture.w / frameW, picture.h / frameH);
   gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 }

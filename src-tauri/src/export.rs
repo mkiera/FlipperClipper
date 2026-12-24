@@ -259,6 +259,7 @@ pub fn start_export(app: AppHandle, job: ExportJob, job_id: u64) -> Result<(), S
     } else {
         "libx264".to_string()
     };
+    let encoder = ffmpeg::encoder_for(&job, &encoder, info.has_audio, info.width, info.height, info.fps);
     let overlay = match job.effects.text.as_ref() {
         Some(text) => Some(prepare_overlay(&text.text)?),
         None => None,
@@ -283,7 +284,7 @@ pub fn start_export(app: AppHandle, job: ExportJob, job_id: u64) -> Result<(), S
     let mut encoding_job = job.clone();
     let (mut command, pending_output) = prepare_export(
         &mut encoding_job,
-        &encoder,
+        encoder,
         &info,
         overlay.as_ref(),
         commands.as_deref(),

@@ -1,9 +1,9 @@
-import { edit, patchUi, refresh, subscribe } from './state';
+import { edit, patchUi, refresh, subscribe, ui } from './state';
 import { applyGain, enableBoost } from './audio';
 import { normalizeGain } from './loudness';
 import { speedAt } from './ramp';
 import { isPlain, locate, remapTime, timelineTime, totalDuration } from './sequence';
-import type { Clip } from './types';
+import { CLIP_EPSILON, type Clip } from './types';
 import {
   clearTrackPreviews,
   hasTrackPreview,
@@ -191,6 +191,9 @@ function armPreviewTimer(): void {
 /** Puts another clip's file in the element and seeks it once it knows its length. */
 function switchTo(url: string, index: number, local: number, timeline: number): void {
   resumeAfterSwitch = resumeAfterSwitch || (!video.paused && !reverseActive);
+  // Loading a file stops the element without a 'pause' event, and sound that ran on through
+  // the load would be heard twice when it is lined up again.
+  pauseTrackPreview();
   seekInFlight = true;
   heldTime = timeline;
   switchLocal = local;
@@ -227,8 +230,16 @@ function advanceClip(): boolean {
   if (next >= edit.clips.length) return false;
   const start = timelineTime(edit.clips, next, edit.clips[next].start);
   if (start >= edit.outPoint - halfFrame()) return false;
+  // A split plays straight through: the element is already running into the next clip.
+  const [here, after] = [edit.clips[clipIndex], edit.clips[next]];
+  if (!video.ended && here.media.path === after.media.path && Math.abs(after.start - here.end) <= CLIP_EPSILON) {
+    clipIndex = next;
+    return true;
+  }
   const resume = !video.paused || video.ended;
   resumeAfterSwitch = resumeAfterSwitch || resume;
+  // 'seeked' starts the tracks again: left running, they would play past the cut and jump back.
+  pauseTrackPreview();
   requestSeek(start);
   // The next clip may be in the same file, where nothing reloads to resume it: an ended file
   // has paused itself.
@@ -276,6 +287,8 @@ export function pause(): void {
   resumeAfterSwitch = false;
   stopReverse();
   video.pause();
+  // An element that is loading the next clip is stopped already and sends no 'pause' event.
+  if (ui.playing) patchUi({ playing: false });
 }
 
 export function togglePlay(): void {
@@ -284,7 +297,7 @@ export function togglePlay(): void {
 }
 
 function isPlaying(): boolean {
-  return reverseActive || !video.paused;
+  return reverseActive || !video.paused || resumeAfterSwitch;
 }
 
 export function seek(t: number): void {
@@ -398,7 +411,7 @@ function reverseTick(): void {
   if (!reverseActive) return;
 
   const now = performance.now();
-  reversePos -= ((now - reverseWall) / 1000) * edit.speed;
+  reversePos -= ((now - reverseWall) / 1000) * speedAt(edit, reversePos);
   reverseWall = now;
   if (reversePos > edit.outPoint) reversePos = edit.outPoint;
 

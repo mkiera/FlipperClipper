@@ -495,13 +495,15 @@ pub fn plan_clips(pieces: &[ClipPiece]) -> Result<(Vec<PlannedClip>, MediaInfo),
             start: piece.start.min(info.duration.max(0.0)),
             end: piece.end.min(info.duration.max(0.0)),
             audio_tracks: info.audio_tracks.len(),
+            sample_aspect: info.sample_aspect,
         });
     }
     let first = pieces
         .iter()
         .map(|piece| &probed[&piece.path])
         .fold(&probed[&pieces[0].path], |best, info| if bigger_frame(info, best) { info } else { best });
-    let canvas = Canvas::new(first.width, first.height, first.fps);
+    let (width, height) = sequence::square_size(first.width, first.height, first.sample_aspect);
+    let canvas = Canvas::new(width, height, first.fps);
     let richest = pieces
         .iter()
         .map(|piece| &probed[&piece.path])
@@ -512,6 +514,7 @@ pub fn plan_clips(pieces: &[ClipPiece]) -> Result<(Vec<PlannedClip>, MediaInfo),
         width: canvas.width,
         height: canvas.height,
         fps: canvas.fps,
+        sample_aspect: 1.0,
         has_audio: probed.values().any(|info| info.has_audio),
         audio_codec: richest.audio_codec.clone(),
         audio_tracks: richest.audio_tracks.clone(),
@@ -523,7 +526,10 @@ pub fn plan_clips(pieces: &[ClipPiece]) -> Result<(Vec<PlannedClip>, MediaInfo),
 /// Larger area wins, then the wider frame, the higher rate and the path, so the choice does not
 /// depend on the order of the clips. sequence.ts timelineMedia makes the same choice.
 fn bigger_frame(a: &MediaInfo, b: &MediaInfo) -> bool {
-    let key = |m: &MediaInfo| (m.width * m.height, m.width);
+    let key = |m: &MediaInfo| {
+        let (width, height) = sequence::square_size(m.width, m.height, m.sample_aspect);
+        (width * height, width)
+    };
     match key(a).cmp(&key(b)) {
         std::cmp::Ordering::Equal => match a.fps.partial_cmp(&b.fps) {
             Some(std::cmp::Ordering::Equal) | None => a.path < b.path,
@@ -532,6 +538,10 @@ fn bigger_frame(a: &MediaInfo, b: &MediaInfo) -> bool {
         order => order == std::cmp::Ordering::Greater,
     }
 }
+
+/// From here on the strip is pulled with a seek per frame. Decoding a 20-minute 1440p60 replay
+/// end to end took 2 min 40 s with every core busy, and seeking to 16 frames of it took 12 s.
+const SEEK_FILMSTRIP_SECONDS: f64 = 60.0;
 
 #[tauri::command(async)]
 pub fn make_filmstrip(path: String, count: u32, height: u32) -> Result<Vec<String>, String> {
@@ -544,7 +554,24 @@ pub fn make_filmstrip(path: String, count: u32, height: u32) -> Result<Vec<Strin
     }
 
     let dir = temp_subdir("filmstrip")?;
-    let frames = render_filmstrip(&path, &dir, count, height, info.duration);
+    let seeked = if info.duration >= SEEK_FILMSTRIP_SECONDS {
+        let whole = PlannedClip {
+            path: path.clone(),
+            start: 0.0,
+            end: info.duration,
+            audio_tracks: 0,
+            sample_aspect: info.sample_aspect,
+        };
+        let args = clips_filmstrip_args(&[whole], count, height, &dir);
+        render_frames(&args, &dir).ok().filter(|strip| strip.len() == count as usize)
+    } else {
+        None
+    };
+    // One decode of the whole file, for a short clip and for one that cannot be seeked.
+    let frames = match seeked {
+        Some(strip) => Ok(strip),
+        None => render_filmstrip(&path, &dir, count, height, info.duration),
+    };
     let _ = std::fs::remove_dir_all(&dir);
     frames
 }
@@ -575,6 +602,9 @@ fn clips_filmstrip_args(clips: &[PlannedClip], count: u32, height: u32, dir: &Pa
         let piece = sequence::window(clips, t, total);
         let Some(clip) = piece.first() else { continue };
         inputs.extend([
+            // Left to itself each of the inputs starts a decoder thread per core.
+            "-threads".to_string(),
+            "2".to_string(),
             "-ss".to_string(),
             format!("{:.3}", clip.start),
             "-i".to_string(),
@@ -689,7 +719,8 @@ pub fn make_preview_proxy(app: AppHandle, path: String) -> Result<String, String
 
     // Named after the source path rather than the clock, so reopening the same clip overwrites
     // one temp file instead of leaving a new proxy behind each time.
-    let output = std::env::temp_dir().join(format!("flipperclipper-proxy-{}.mp4", path_key(&path)));
+    let output = std::env::temp_dir().join(format!("{PROXY_PREFIX}{}.mp4", path_key(&path)));
+    PROXIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(output.clone());
 
     let status = ffmpeg::hidden_command("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i", path.as_str()])
@@ -1186,6 +1217,61 @@ pub fn cli_file_path() -> Option<String> {
         .map(|arg| arg.to_string_lossy().into_owned())
 }
 
+/// The app's temp files start with one of these, and the process id follows in all but the
+/// preview copies, which are named after the video they stand in for.
+const TEMP_PREFIX: &str = "flipperclipper-";
+const PROXY_PREFIX: &str = "flipperclipper-proxy-";
+
+/// Another open window may still be playing from files younger than this.
+const TEMP_KEPT: std::time::Duration = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+
+/// Preview copies this process made, for clear_own_temp.
+static PROXIES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// What this process left in the temp folder: about 70 MB of audio previews after a session with
+/// a six-track recording, and a preview copy of each video that needed one.
+pub fn clear_own_temp() {
+    let mut proxies = PROXIES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for path in proxies.drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+    let pid = std::process::id().to_string();
+    sweep_temp(&std::env::temp_dir(), |name, _| {
+        ["audio", "filmstrip", "overlay", "diagnostic"].iter().any(|kind| {
+            name.strip_prefix(TEMP_PREFIX)
+                .and_then(|rest| rest.strip_prefix(kind))
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|rest| rest.split('-').next() == Some(pid.as_str()))
+        })
+    });
+}
+
+/// What earlier runs left behind: a crash, an update, or a version that never cleared up.
+pub fn clear_old_temp() {
+    sweep_temp(&std::env::temp_dir(), |name, age| {
+        let ours = ["audio-", "filmstrip-", "overlay-", "diagnostic-"]
+            .iter()
+            .any(|kind| name.strip_prefix(TEMP_PREFIX).is_some_and(|rest| rest.starts_with(kind)))
+            || name.starts_with(PROXY_PREFIX);
+        ours && age > TEMP_KEPT
+    });
+}
+
+fn sweep_temp(dir: &Path, remove: impl Fn(&str, std::time::Duration) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.starts_with(TEMP_PREFIX)) else { continue };
+        let Ok(meta) = entry.metadata() else { continue };
+        let age = meta.modified().ok().and_then(|at| at.elapsed().ok()).unwrap_or_default();
+        if !remove(name, age) {
+            continue;
+        }
+        let path = entry.path();
+        let _ = if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
+    }
+}
+
 fn temp_subdir(kind: &str) -> Result<PathBuf, String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1459,6 +1545,21 @@ frame=  600 fps=0.0
 
     use std::time::Duration;
 
+    #[test]
+    fn the_temp_sweep_takes_only_what_it_is_told_to() {
+        let dir = std::env::temp_dir().join(format!("fc-sweep-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("flipperclipper-audio-1-2")).unwrap();
+        std::fs::write(dir.join("flipperclipper-audio-1-2").join("track-0.m4a"), "x").unwrap();
+        std::fs::write(dir.join("flipperclipper-proxy-abc.mp4"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("flipperclipper-audio-3-4")).unwrap();
+        std::fs::write(dir.join("holiday.mp4"), "x").unwrap();
+        sweep_temp(&dir, |name, _| name.starts_with("flipperclipper-audio-1-") || name.contains("proxy") || name == "holiday.mp4");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["flipperclipper-audio-3-4", "holiday.mp4"], "a file that is not the app's is never offered");
+    }
+
     fn at(secs: u64) -> String {
         utc_stamp(UNIX_EPOCH + Duration::from_secs(secs))
     }
@@ -1534,6 +1635,7 @@ frame=  600 fps=0.0
             width,
             height,
             fps,
+            sample_aspect: 1.0,
             rotation: 0,
             has_audio: true,
             video_codec: "h264".to_string(),
