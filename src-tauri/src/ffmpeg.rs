@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::ramp::{self, SpeedPoint};
+use crate::sequence::{self, Canvas, ClipPiece, PlannedClip};
 use serde_json::Value;
 
 /// A rectangle in *source* pixels, in display orientation.
@@ -33,6 +34,8 @@ pub struct MediaInfo {
     pub height: i64,
     pub fps: f64,
     pub rotation: i64,
+    /// Width over height of one stored pixel, as shown after the rotation. 1 for square pixels.
+    pub sample_aspect: f64,
     pub has_audio: bool,
     pub video_codec: String,
     pub audio_codec: Option<String>,
@@ -285,6 +288,208 @@ impl Orientation {
     }
 }
 
+/// How a fisheye lens maps the angle off its axis onto the picture: v360's input names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LensProjection {
+    Equidistant,
+    Equisolid,
+    Stereographic,
+    Orthographic,
+}
+
+impl LensProjection {
+    fn v360(self) -> &'static str {
+        match self {
+            LensProjection::Equidistant => "fisheye",
+            LensProjection::Equisolid => "equisolid",
+            LensProjection::Stereographic => "sg",
+            LensProjection::Orthographic => "og",
+        }
+    }
+}
+
+/// What the source picture is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DistortFrom {
+    Fisheye,
+    Normal,
+    Equirect,
+}
+
+/// What the Distortion effect draws, as v360's output names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DistortTo {
+    Normal,
+    Panorama,
+    Equirect,
+    Fisheye,
+    Planet,
+}
+
+impl DistortTo {
+    fn v360(self) -> &'static str {
+        match self {
+            DistortTo::Normal => "flat",
+            DistortTo::Panorama => "cylindrical",
+            DistortTo::Equirect => "e",
+            DistortTo::Fisheye => "fisheye",
+            DistortTo::Planet => "sg",
+        }
+    }
+}
+
+/// The Distortion effect. The circle is in turned frame pixels; the angles are v360's yaw,
+/// pitch and roll in its default order, worked out by lens.ts.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LensJob {
+    pub from: DistortFrom,
+    pub cx: f64,
+    pub cy: f64,
+    pub r: f64,
+    pub lens_fov: f64,
+    pub projection: LensProjection,
+    pub in_h_fov: f64,
+    pub in_v_fov: f64,
+    pub to: DistortTo,
+    pub yaw: f64,
+    pub pitch: f64,
+    pub roll: f64,
+    pub h_fov: f64,
+    pub v_fov: f64,
+    pub width: i64,
+    pub height: i64,
+    /// Rows v360 renders before the output's own are cut from them at crop_y: a normal view's
+    /// rise. v360's v_offset stops at one tangent unit, which a wide view passes early.
+    #[serde(default)]
+    pub render_height: i64,
+    #[serde(default)]
+    pub crop_y: i64,
+}
+
+/// The output size of the Distortion effect: even, as the encoders need.
+fn lens_size(lens: &LensJob) -> (i64, i64) {
+    let even = |n: i64| (n.clamp(16, 8192) / 2) * 2;
+    (even(lens.width), even(lens.height))
+}
+
+/// A number for a filter argument: three decimals at most, no trailing zeros, never "-0".
+fn short_number(v: f64) -> String {
+    let s = format!("{:.3}", v);
+    let s = s.trim_end_matches('0').trim_end_matches('.').to_string();
+    if s == "-0" {
+        "0".to_string()
+    } else {
+        s
+    }
+}
+
+/// The fisheye's circle cut out as a square and centred, black where it runs off the frame
+/// and outside the circle. v360 maps its fisheye input's full width and height to the lens
+/// field, so the square has to be exactly the circle's diameter, and it reads past the field
+/// as if the picture went on, so everything outside the circle is masked to black. The mask
+/// is drawn once and held for every frame: drawing it per frame took six times as long.
+fn fisheye_square(lens: &LensJob, width: i64, height: i64) -> Vec<String> {
+    let side = ((lens.r * 2.0).round() as i64).max(2);
+    let side = side + side % 2;
+    // Every edge on an even pixel: 4:2:0 chroma cannot be cut or padded at an odd one.
+    let even = |v: i64| v - v.rem_euclid(2);
+    let left = even((lens.cx - side as f64 / 2.0).round() as i64);
+    let top = even((lens.cy - side as f64 / 2.0).round() as i64);
+    let x0 = left.clamp(0, even(width));
+    let y0 = top.clamp(0, even(height));
+    let x1 = (left + side).clamp(0, even(width));
+    let y1 = (top + side).clamp(0, even(height));
+    let mut parts = Vec::new();
+    if x1 - x0 >= 2 && y1 - y0 >= 2 {
+        if x0 != 0 || y0 != 0 || x1 != width || y1 != height {
+            parts.push(format!("crop={}:{}:{}:{}", x1 - x0, y1 - y0, x0, y0));
+        }
+        if x1 - x0 != side || y1 - y0 != side {
+            parts.push(format!("pad={side}:{side}:{}:{}:black", x0 - left, y0 - top));
+        }
+    } else {
+        // The circle lies wholly off the frame: what it sees is black.
+        parts.push(format!("crop=2:2:0:0,scale={side}:{side},drawbox=c=black:t=fill"));
+    }
+    let c = short_number(side as f64 / 2.0 - 0.5);
+    let rr = (side / 2) * (side / 2);
+    parts.push(format!(
+        "format=yuva420p[lenssq];color=c=white:s={side}x{side}:r=1:d=1,format=gray,geq=lum='if(lte((X-{c})*(X-{c})+(Y-{c})*(Y-{c}),{rr}),255,0)'[lensmask];[lenssq][lensmask]alphamerge"
+    ));
+    parts.push("premultiply=inplace=1".to_string());
+    parts.push("format=yuv420p".to_string());
+    parts
+}
+
+/// The Distortion effect: the source prepared for v360, then reprojected.
+fn lens_filters(lens: &LensJob, width: i64, height: i64) -> Vec<String> {
+    let (out_w, out_h) = lens_size(lens);
+    let f = short_number;
+    let mut parts = Vec::new();
+    let input = match lens.from {
+        DistortFrom::Fisheye => {
+            parts.extend(fisheye_square(lens, width, height));
+            format!(
+                "input={}:ih_fov={}:iv_fov={}",
+                lens.projection.v360(),
+                f(lens.lens_fov),
+                f(lens.lens_fov)
+            )
+        }
+        DistortFrom::Normal => {
+            // v360 fills what a normal camera never saw with its top-left pixel. Two black pixels
+            // round the edge make that black, and the field grows to cover them.
+            parts.push("pad=iw+4:ih+4:2:2:black".to_string());
+            let widen = |fov: f64, size: i64| {
+                let t = (fov.to_radians() / 2.0).tan() * (size + 4) as f64 / size.max(1) as f64;
+                2.0 * t.atan().to_degrees()
+            };
+            format!(
+                "input=flat:ih_fov={}:iv_fov={}",
+                f(widen(lens.in_h_fov, width)),
+                f(widen(lens.in_v_fov, height))
+            )
+        }
+        DistortFrom::Equirect => "input=e".to_string(),
+    };
+    let render_h = if lens.render_height > out_h { (lens.render_height.min(16384) / 2) * 2 } else { out_h };
+    parts.push(format!(
+        "v360={}:output={}:h_fov={}:v_fov={}:yaw={}:pitch={}:roll={}:w={}:h={}:interp=cubic",
+        input,
+        lens.to.v360(),
+        f(lens.h_fov),
+        f(lens.v_fov),
+        f(lens.yaw),
+        f(lens.pitch),
+        f(lens.roll),
+        out_w,
+        render_h
+    ));
+    if render_h > out_h {
+        let y = lens.crop_y.clamp(0, render_h - out_h);
+        parts.push(format!("crop={}:{}:0:{}", out_w, out_h, y));
+    }
+    // v360 hands back the input's sample aspect; the new frame has square pixels.
+    parts.push("setsar=1".to_string());
+    parts
+}
+
+/// The crop, or the lens view that takes its place, after the turn.
+fn framing_filters(job: &ExportJob, width: i64, height: i64) -> Vec<String> {
+    if let Some(lens) = job.lens.as_ref() {
+        return lens_filters(lens, width, height);
+    }
+    job.crop
+        .as_ref()
+        .and_then(|r| normalize_crop(r, width, height))
+        .map(|r| vec![format!("crop={}:{}:{}:{}", r.w, r.h, r.x, r.y)])
+        .unwrap_or_default()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportJob {
@@ -300,6 +505,9 @@ pub struct ExportJob {
     #[serde(default)]
     pub orientation: Orientation,
     pub crop: Option<Rect>,
+    /// A fisheye view in place of the crop. When set, `crop` is ignored.
+    #[serde(default)]
+    pub lens: Option<LensJob>,
     pub mute: bool,
     pub reverse: bool,
     /// EBU R128 loudness normalisation. Emitted before `volume`, which trims from there.
@@ -321,6 +529,10 @@ pub struct ExportJob {
     pub video_kbps: Option<i64>,
     #[serde(default)]
     pub effects: Effects,
+    /// Empty for one file. Otherwise the clips in order, `input` is the first clip's file, and
+    /// the trim, the speed curve and every keyframe are times on the timeline they make.
+    #[serde(default)]
+    pub clips: Vec<ClipPiece>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -443,6 +655,19 @@ pub(crate) const LOUDNORM: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
 /// measured loudness into one fixed gain.
 pub(crate) const LOUDNORM_TARGET_LUFS: f64 = -16.0;
 
+/// The normalising chain. loudnorm fed three seconds of digital silence waits for sound at no
+/// gain and then climbs by half a decibel a second, which left a quiet clip 20 dB under the
+/// target. Noise near -100 dBFS under those seconds, with a threshold below it, starts it
+/// properly. It hands on 192 kHz whatever it was given: left alone that makes a WAV four times
+/// the size, and an AAC at 96 kHz that spends its bitrate on what nobody hears.
+fn normalize_filters() -> [String; 3] {
+    [
+        "aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)'".to_string(),
+        format!("{LOUDNORM}:measured_thresh=-99"),
+        "aresample=48000".to_string(),
+    ]
+}
+
 /// The filters that carry a speed curve through the audio.
 ///
 /// rubberband takes the whole of the app's speed range in one stage, so the curve drives it
@@ -473,7 +698,7 @@ fn audio_filters(job: &ExportJob) -> Vec<String> {
         atempo_chain(job.speed)
     };
     if job.normalize {
-        parts.push(LOUDNORM.to_string());
+        parts.extend(normalize_filters());
     }
     if (job.volume - 1.0).abs() > 1e-9 {
         parts.push(format!("volume={}", fmt_num(job.volume)));
@@ -503,6 +728,15 @@ fn active_audio_tracks(job: &ExportJob) -> Vec<&AudioTrackEdit> {
 }
 
 pub fn audio_mix_filter(tracks: &[AudioTrackEdit]) -> Option<(String, String)> {
+    audio_mix_filter_from(tracks, |index| format!("[0:a:{}]", index))
+}
+
+/// The mix, reading each track from the pad `input` names: a file's stream, or a joined
+/// timeline's `[sa<N>]`.
+pub fn audio_mix_filter_from(
+    tracks: &[AudioTrackEdit],
+    input: impl Fn(usize) -> String,
+) -> Option<(String, String)> {
     let active: Vec<&AudioTrackEdit> = tracks.iter().filter(|track| !track.mute).collect();
     if active.is_empty() {
         return None;
@@ -513,8 +747,8 @@ pub fn audio_mix_filter(tracks: &[AudioTrackEdit]) -> Option<(String, String)> {
     for (position, track) in active.iter().enumerate() {
         let label = format!("track{}", position);
         stages.push(format!(
-            "[0:a:{}]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume={}[{}]",
-            track.index,
+            "{}aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume={}[{}]",
+            input(track.index),
             fmt_num(track.volume),
             label
         ));
@@ -534,10 +768,14 @@ pub fn audio_mix_filter(tracks: &[AudioTrackEdit]) -> Option<(String, String)> {
 }
 
 fn custom_audio_graph(job: &ExportJob) -> Option<(String, String)> {
+    custom_audio_graph_from(job, |index| format!("[0:a:{}]", index))
+}
+
+fn custom_audio_graph_from(job: &ExportJob, source: impl Fn(usize) -> String) -> Option<(String, String)> {
     if job.audio_tracks.is_empty() || job.mute {
         return None;
     }
-    let (mut graph, input) = audio_mix_filter(&job.audio_tracks)?;
+    let (mut graph, input) = audio_mix_filter_from(&job.audio_tracks, source)?;
     let filters = audio_filters(job);
     if !filters.is_empty() {
         graph.push(';');
@@ -1424,6 +1662,9 @@ pub fn turned_size(job: &ExportJob, width: i64, height: i64) -> (i64, i64) {
 }
 
 fn cropped_size(job: &ExportJob, width: i64, height: i64) -> (i64, i64) {
+    if let Some(lens) = job.lens.as_ref() {
+        return lens_size(lens);
+    }
     match job
         .crop
         .as_ref()
@@ -1442,6 +1683,31 @@ enum EncoderFamily {
     Nvenc,
     Qsv,
     Amf,
+}
+
+/// The frame sizes every hardware H.264 encoder takes. NVENC refuses a side over 4096, and one
+/// under about 146 on an RTX 2080.
+const HARDWARE_SIDES: std::ops::RangeInclusive<i64> = 160..=4096;
+
+/// The encoder for this job: the one asked for, or software when the finished frame is a size
+/// the hardware refuses, which would fail the export.
+pub fn encoder_for<'a>(
+    job: &ExportJob,
+    encoder: &'a str,
+    has_audio: bool,
+    width: i64,
+    height: i64,
+    fps: f64,
+) -> &'a str {
+    let (width, height) = turned_size(job, width, height);
+    let (width, height) = cropped_size(job, width, height);
+    let fit_kbps = fit_video_kbps(job, has_audio && !job.mute);
+    let (_, width, height) = scale_step(job, width, height, fps, fit_kbps);
+    if HARDWARE_SIDES.contains(&width) && HARDWARE_SIDES.contains(&height) {
+        encoder
+    } else {
+        "libx264"
+    }
 }
 
 /// Appends a run of literal flags. Exists only so the assembly below reads as
@@ -1650,6 +1916,54 @@ pub fn build_args(
     fps: f64,
     font: Option<&Path>,
 ) -> Vec<String> {
+    build_args_with_clips(job, encoder, has_audio, width, height, fps, font, None)
+}
+
+/// The audio tracks a joined timeline has to carry out of its graph: the unmuted ones the
+/// mixer uses, or the first alone when there is no mix.
+fn joined_tracks(job: &ExportJob) -> Vec<usize> {
+    if job.audio_tracks.is_empty() {
+        vec![0]
+    } else {
+        active_audio_tracks(job).iter().map(|track| track.index).collect()
+    }
+}
+
+/// The audio end of a joined timeline's graph: mixed when there is a mix, then the same
+/// filters a single file gets. Returns the label to map.
+fn joined_audio_tail(job: &ExportJob, graph: &mut String) -> String {
+    if let Some((mix, label)) = custom_audio_graph_from(job, |index| format!("[sa{}]", index)) {
+        graph.push(';');
+        graph.push_str(&mix);
+        return label;
+    }
+    let filters = audio_filters(job);
+    graph.push(';');
+    if filters.is_empty() {
+        graph.push_str("[sa0]anull[aout]");
+    } else {
+        graph.push_str(&format!("[sa0]{}[aout]", filters.join(",")));
+    }
+    "[aout]".to_string()
+}
+
+/// build_args for a timeline of several clips. `clips` is the whole timeline with each file's
+/// track count; the job's trim picks the part of it that is exported. width, height and fps
+/// are the canvas every clip is fitted into.
+#[allow(clippy::too_many_arguments)]
+pub fn build_args_with_clips(
+    job: &ExportJob,
+    encoder: &str,
+    has_audio: bool,
+    width: i64,
+    height: i64,
+    fps: f64,
+    font: Option<&Path>,
+    clips: Option<&[PlannedClip]>,
+) -> Vec<String> {
+    let joined: Option<Vec<PlannedClip>> =
+        clips.map(|clips| sequence::window(clips, job.in_point, job.out_point));
+    let canvas = Canvas::new(width, height, fps);
     let mut args: Vec<String> = Vec::new();
     let keep_audio = has_audio
         && !job.mute
@@ -1668,14 +1982,19 @@ pub fn build_args(
     // and still frame-accurate. Its companion is -t and deliberately not -to - an output-side -to
     // is measured on the setpts-scaled timeline, so a 2x export of [10s, 20s] with "-to 20" keeps
     // writing until it has produced 20 seconds. Getting this backwards still exits zero.
-    args.push("-ss".to_string());
-    args.push(fmt_time(job.in_point));
-    args.push("-t".to_string());
-    args.push(fmt_time(source_duration(job)));
-    args.push("-i".to_string());
-    args.push(job.input.clone());
+    if let Some(clips) = joined.as_ref() {
+        args.extend(sequence::input_args(clips));
+    } else {
+        args.push("-ss".to_string());
+        args.push(fmt_time(job.in_point));
+        args.push("-t".to_string());
+        args.push(fmt_time(source_duration(job)));
+        args.push("-i".to_string());
+        args.push(job.input.clone());
+    }
 
-    if job.lossless {
+    // A stream copy cannot cut mid-GOP or join different files, so a timeline never gets one.
+    if job.lossless && joined.is_none() {
         // Only reachable when trim is the sole edit. mkv is the cross-container lossless target -
         // stream copy cannot change codecs, but Matroska holds anything. make_zero rebases the
         // timestamps after the keyframe seek, or the first packet carries a negative PTS.
@@ -1699,7 +2018,11 @@ pub fn build_args(
         // is a video stream) out of the container. job.mute is ignored here: -an beside -vn would ask
         // ffmpeg for a file with no streams at all.
         push_all(&mut args, &["-vn"]);
-        if let Some((graph, output)) = custom_audio.as_ref() {
+        if let Some(clips) = joined.as_ref() {
+            let mut graph = sequence::graph(clips, None, &joined_tracks(job));
+            let output = joined_audio_tail(job, &mut graph);
+            push_all(&mut args, &["-filter_complex", &graph, "-map", &output]);
+        } else if let Some((graph, output)) = custom_audio.as_ref() {
             push_all(&mut args, &["-filter_complex", graph, "-map", output]);
         } else {
             push_all(&mut args, &["-map", "0:a:0"]);
@@ -1726,19 +2049,13 @@ pub fn build_args(
         // width without upscaling; the fps cap matters more, since gif has no interframe compression.
         // No -map, -an or -pix_fmt: with a filter_complex the graph's output is the only mapped
         // stream, and paletteuse emits pal8 that forcing yuv420p would break.
-        let crop = job
-            .crop
-            .as_ref()
-            .and_then(|r| normalize_crop(r, width, height));
         // The gif chain owns its own frame rate and width caps, so neither an
         // explicit output height nor an explicit bitrate applies here.
         let (fps_cap, width_cap) = gif_caps(job.quality);
 
         let mut chain: Vec<String> = Vec::new();
         chain.extend(job.orientation.filters());
-        if let Some(r) = crop {
-            chain.push(format!("crop={}:{}:{}:{}", r.w, r.h, r.x, r.y));
-        }
+        chain.extend(framing_filters(job, width, height));
         let (cut_width, cut_height) = cropped_size(job, width, height);
         chain.extend(source_clock_filters(job, cut_width, cut_height, fps));
         chain.extend(retime_filters(job, fps));
@@ -1758,7 +2075,14 @@ pub fn build_args(
         ));
 
         args.push("-filter_complex".to_string());
-        args.push(chain.join(","));
+        match joined.as_ref() {
+            Some(clips) => args.push(format!(
+                "{};[sv]{}",
+                sequence::graph(clips, Some(canvas), &[]),
+                chain.join(",")
+            )),
+            None => args.push(chain.join(",")),
+        }
         // Loop forever. It is the muxer's default today, but a default is a muxer detail and "a gif
         // that plays once and freezes" takes a day to trace back to a dropped flag.
         push_all(&mut args, &["-loop", "0"]);
@@ -1771,12 +2095,14 @@ pub fn build_args(
     // Explicit maps rather than default stream selection: a phone or GoPro file often carries a
     // timecode or subtitle stream MP4 cannot hold, and the mux fails at the end of a finished
     // encode. The `?` makes the audio map optional, for a file that turns out to have none.
-    push_all(&mut args, &["-map", "0:v:0"]);
-    if keep_audio {
-        if let Some((graph, output)) = custom_audio.as_ref() {
-            push_all(&mut args, &["-filter_complex", graph, "-map", output]);
-        } else {
-            push_all(&mut args, &["-map", "0:a:0?"]);
+    if joined.is_none() {
+        push_all(&mut args, &["-map", "0:v:0"]);
+        if keep_audio {
+            if let Some((graph, output)) = custom_audio.as_ref() {
+                push_all(&mut args, &["-filter_complex", graph, "-map", output]);
+            } else {
+                push_all(&mut args, &["-map", "0:a:0?"]);
+            }
         }
     }
 
@@ -1784,10 +2110,6 @@ pub fn build_args(
         push_all(&mut args, &["-an"]);
     }
 
-    let crop = job
-        .crop
-        .as_ref()
-        .and_then(|r| normalize_crop(r, width, height));
     let (effective_width, effective_height) = cropped_size(job, width, height);
 
     let is_webm = job.format == ExportFormat::Webm;
@@ -1802,11 +2124,9 @@ pub fn build_args(
     let mut vfilters: Vec<String> = Vec::new();
     // Ahead of the crop, so the rectangle the UI produced lands on the frame it was drawn on.
     vfilters.extend(job.orientation.filters());
-    if let Some(r) = crop {
-        // Crop first, so setpts and scale only see the surviving pixels and the coordinates stay in
-        // the source pixel space the overlay measured them in.
-        vfilters.push(format!("crop={}:{}:{}:{}", r.w, r.h, r.x, r.y));
-    }
+    // Crop first, so setpts and scale only see the surviving pixels and the coordinates stay in
+    // the source pixel space the overlay measured them in.
+    vfilters.extend(framing_filters(job, width, height));
     // After the crop, so the boxes are measured in the frame the user drew them on, and before
     // anything retimes the stream, so their keyframes run on the source clock.
     vfilters.extend(source_clock_filters(job, effective_width, effective_height, fps));
@@ -1830,12 +2150,24 @@ pub fn build_args(
     }
     // After reverse, because a fade in belongs at the start of what will be watched.
     vfilters.extend(fade_filters(&job.effects, output_duration(job), true));
-    if !vfilters.is_empty() {
+    if let Some(clips) = joined.as_ref() {
+        // One graph carries the join, the picture's filters and the sound's, since -vf and -af
+        // only reach a stream that comes straight from an input.
+        let tracks = if keep_audio { joined_tracks(job) } else { Vec::new() };
+        let mut graph = sequence::graph(clips, Some(canvas), &tracks);
+        let chain = if vfilters.is_empty() { "null".to_string() } else { vfilters.join(",") };
+        graph.push_str(&format!(";[sv]{}[vout]", chain));
+        let audio = keep_audio.then(|| joined_audio_tail(job, &mut graph));
+        push_all(&mut args, &["-filter_complex", &graph, "-map", "[vout]"]);
+        if let Some(label) = audio {
+            push_all(&mut args, &["-map", &label]);
+        }
+    } else if !vfilters.is_empty() {
         args.push("-vf".to_string());
         args.push(vfilters.join(","));
     }
 
-    if keep_audio && custom_audio.is_none() {
+    if keep_audio && custom_audio.is_none() && joined.is_none() {
         let afilters = audio_filters(job);
         if !afilters.is_empty() {
             args.push("-af".to_string());
@@ -2101,6 +2433,25 @@ fn parse_rational(text: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// ffprobe's "64:45". Within 2% of square counts as square: scaled exports carry ratios such as
+/// 1280:1279, which nobody means as a stretch.
+fn read_sample_aspect(stream: &Value, rotation: i64) -> f64 {
+    let aspect = stream
+        .get("sample_aspect_ratio")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(num, den)| Some((num.parse::<f64>().ok()?, den.parse::<f64>().ok()?)))
+        .filter(|(num, den)| *num > 0.0 && *den > 0.0)
+        .map_or(1.0, |(num, den)| num / den);
+    if (aspect - 1.0).abs() < 0.02 {
+        1.0
+    } else if rotation == 90 || rotation == 270 {
+        1.0 / aspect
+    } else {
+        aspect
+    }
+}
+
 /// Modern files carry it in the video stream's Display Matrix side data, older MOV files only
 /// in the `rotate` tag. The two use opposite signs for the same physical rotation, which does
 /// not matter here: the only consumer is the 90/270 dimension swap.
@@ -2202,6 +2553,7 @@ pub fn parse_probe(json: &str, path: &str, size_bytes: u64) -> Result<MediaInfo,
         height,
         fps,
         rotation,
+        sample_aspect: read_sample_aspect(video, rotation),
         has_audio: !audio_tracks.is_empty(),
         video_codec: video
             .get("codec_name")
@@ -2541,6 +2893,7 @@ mod tests {
             ramp: Vec::new(),
             orientation: Orientation::default(),
             crop: None,
+            lens: None,
             mute: false,
             reverse: false,
             normalize: false,
@@ -2553,6 +2906,7 @@ mod tests {
             output_height: None,
             video_kbps: None,
             effects: Effects::default(),
+            clips: Vec::new(),
         }
     }
 
@@ -3565,7 +3919,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("loudnorm=I=-16:TP=-1.5:LRA=11")
+            Some("aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000")
         );
 
         // atempo first, so loudnorm measures the audio at the speed it will be heard at.
@@ -3573,7 +3927,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("atempo=2.0,loudnorm=I=-16:TP=-1.5:LRA=11")
+            Some("atempo=2.0,aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000")
         );
 
         // The pair the UI actually produces: normalise to a known level, then trim from it.
@@ -3582,7 +3936,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("loudnorm=I=-16:TP=-1.5:LRA=11,volume=0.5")
+            Some("aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000,volume=0.5")
         );
     }
 
@@ -3640,6 +3994,205 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(value_after(&args, "-vf"), Some("reverse"));
         assert_eq!(value_after(&args, "-af"), Some("areverse"));
+    }
+
+    // -- distortion ---------------------------------------------------------
+
+    fn sky_lens() -> LensJob {
+        LensJob {
+            from: DistortFrom::Fisheye,
+            cx: 1920.0,
+            cy: 1065.0,
+            r: 805.0,
+            lens_fov: 180.0,
+            projection: LensProjection::Equidistant,
+            in_h_fov: 90.0,
+            in_v_fov: 59.0,
+            to: DistortTo::Normal,
+            yaw: 0.0,
+            pitch: 35.5,
+            roll: -180.0,
+            h_fov: 70.0,
+            v_fov: 42.5,
+            render_height: 0,
+            crop_y: 0,
+            width: 722,
+            height: 406,
+        }
+    }
+
+    const SKY_MASK: &str = "format=yuva420p[lenssq];color=c=white:s=1610x1610:r=1:d=1,format=gray,geq=lum='if(lte((X-804.5)*(X-804.5)+(Y-804.5)*(Y-804.5),648025),255,0)'[lensmask];[lenssq][lensmask]alphamerge,premultiply=inplace=1,format=yuv420p,";
+
+    #[test]
+    fn a_fisheye_is_cut_square_masked_to_its_circle_and_reprojected() {
+        let mut j = job(QualityPreset::Balanced);
+        j.lens = Some(sky_lens());
+        let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+        assert_eq!(
+            value_after(&args, "-vf"),
+            Some(format!("crop=1610:1610:1114:260,{SKY_MASK}v360=input=fisheye:ih_fov=180:iv_fov=180:output=flat:h_fov=70:v_fov=42.5:yaw=0:pitch=35.5:roll=-180:w=722:h=406:interp=cubic,setsar=1").as_str())
+        );
+    }
+
+    #[test]
+    fn a_circle_past_the_frame_edge_is_padded_back_to_its_full_square() {
+        let mut j = job(QualityPreset::Balanced);
+        let mut lens = sky_lens();
+        lens.cy = 700.0;
+        lens.r = 800.0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.starts_with("crop=1600:1500:1120:0,pad=1600:1600:0:100:black,format=yuva420p[lenssq]"), "{vf}");
+    }
+
+    #[test]
+    fn distortion_replaces_the_crop_and_sets_the_frame_size_downstream() {
+        let mut j = job(QualityPreset::Balanced);
+        j.crop = Some(Rect { x: 0, y: 0, w: 640, h: 360 });
+        j.lens = Some(sky_lens());
+        j.output_height = Some(360);
+        let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(!vf.contains("crop=640"), "{vf}");
+        // 722x406 scaled to a 360 short edge.
+        assert!(vf.contains("setsar=1,scale="), "{vf}");
+        assert_eq!(cropped_size(&j, 3840, 2160), (722, 406));
+    }
+
+    #[test]
+    fn distortion_follows_the_turn() {
+        let mut j = job(QualityPreset::Balanced);
+        j.orientation = Orientation { rotate: 90, flip_h: false, flip_v: false };
+        let mut lens = sky_lens();
+        lens.cx = 1080.0;
+        lens.cy = 1920.0;
+        lens.r = 1080.0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.starts_with("transpose=1,crop=2160:2160:0:840,format=yuva420p"), "{vf}");
+    }
+
+    #[test]
+    fn a_circle_barely_on_the_frame_cuts_on_even_pixels_only() {
+        let mut j = job(QualityPreset::Balanced);
+        let mut lens = sky_lens();
+        lens.cx = -804.0;
+        lens.cy = 1065.5;
+        lens.r = 805.0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 1921, 1081, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.starts_with("crop=2:2:0:0,scale=1610:1610,drawbox"), "{vf}");
+        lens.cx = -803.0;
+        lens.cy = 1065.0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 1921, 1081, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.starts_with("crop=2:820:0:260,pad=1610:1610:1608:0:black,format=yuva420p"), "{vf}");
+    }
+
+    #[test]
+    fn each_lens_type_and_view_has_its_v360_name() {
+        let mut j = job(QualityPreset::Balanced);
+        for (projection, name) in [
+            (LensProjection::Equisolid, "input=equisolid:"),
+            (LensProjection::Stereographic, "input=sg:"),
+            (LensProjection::Orthographic, "input=og:"),
+        ] {
+            let mut lens = sky_lens();
+            lens.projection = projection;
+            j.lens = Some(lens);
+            let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+            assert!(value_after(&args, "-vf").unwrap().contains(name));
+        }
+        for (to, name) in [
+            (DistortTo::Panorama, "output=cylindrical:"),
+            (DistortTo::Equirect, "output=e:"),
+            (DistortTo::Fisheye, "output=fisheye:"),
+            (DistortTo::Planet, "output=sg:"),
+        ] {
+            let mut lens = sky_lens();
+            lens.to = to;
+            j.lens = Some(lens);
+            let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+            assert!(value_after(&args, "-vf").unwrap().contains(name));
+        }
+    }
+
+    #[test]
+    fn a_normal_source_gets_a_black_edge_and_the_field_that_covers_it() {
+        let mut j = job(QualityPreset::Balanced);
+        let mut lens = sky_lens();
+        lens.from = DistortFrom::Normal;
+        lens.in_h_fov = 90.0;
+        lens.in_v_fov = 90.0;
+        lens.to = DistortTo::Fisheye;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 1000, 1000, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        // tan(45) * 1004 / 1000 is 1.004: 2 atan of that is 90.229 degrees.
+        assert!(vf.starts_with("pad=iw+4:ih+4:2:2:black,v360=input=flat:ih_fov=90.229:iv_fov=90.229:output=fisheye:"), "{vf}");
+        assert!(!vf.contains("geq"), "{vf}");
+    }
+
+    #[test]
+    fn a_360_source_goes_straight_in_and_a_rise_renders_taller_then_cuts() {
+        let mut j = job(QualityPreset::Balanced);
+        let mut lens = sky_lens();
+        lens.from = DistortFrom::Equirect;
+        lens.render_height = 1700;
+        lens.crop_y = 0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 3840, 1920, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.starts_with("v360=input=e:output=flat:"), "{vf}");
+        assert!(!vf.contains("v_offset"), "{vf}");
+        assert!(vf.contains(&format!(":w={}:h=1700:interp=cubic,crop={}:{}:0:0,", lens.width, lens.width, lens.height)), "{vf}");
+        // A crop past the rendered rows is held inside them.
+        lens.crop_y = 9999;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 3840, 1920, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(vf.contains(&format!("crop={}:{}:0:{},", lens.width, lens.height, 1700 - lens.height)), "{vf}");
+        // No taller render, no cut.
+        lens.render_height = 0;
+        j.lens = Some(lens);
+        let args = build_args(&j, "libx264", true, 3840, 1920, 30.0, None);
+        let vf = value_after(&args, "-vf").unwrap();
+        assert!(!vf.contains("crop="), "{vf}");
+    }
+
+    #[test]
+    fn a_gif_takes_the_distortion_too() {
+        let mut j = job(QualityPreset::Balanced);
+        j.format = ExportFormat::Gif;
+        j.output = "out.gif".to_string();
+        j.lens = Some(sky_lens());
+        let args = build_args(&j, "libx264", true, 3840, 2160, 30.0, None);
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.starts_with("crop=1610:1610:1114:260,format=yuva420p[lenssq]"), "{graph}");
+    }
+
+    #[test]
+    fn a_lens_job_reads_from_the_ui_names() {
+        let job: ExportJob = serde_json::from_value(serde_json::json!({
+            "input": "in.mp4", "output": "out.mp4", "inPoint": 0.0, "outPoint": 1.0,
+            "speed": 1.0, "crop": null, "mute": false, "reverse": false, "normalize": false,
+            "volume": 1.0, "format": "mp4", "quality": "balanced", "targetMb": null,
+            "lossless": false, "outputHeight": null, "videoKbps": null,
+            "lens": { "from": "normal", "cx": 1.0, "cy": 2.0, "r": 3.0, "lensFov": 180.0,
+                      "projection": "equisolid", "inHFov": 80.0, "inVFov": 50.0, "to": "planet",
+                      "yaw": 1.0, "pitch": 2.0, "roll": 3.0, "hFov": 70.0, "vFov": 40.0,
+                      "width": 640, "height": 360 }
+        }))
+        .unwrap();
+        let lens = job.lens.unwrap();
+        assert_eq!(lens.from, DistortFrom::Normal);
+        assert_eq!(lens.to, DistortTo::Planet);
+        assert_eq!(lens.projection, LensProjection::Equisolid);
+        assert_eq!((lens.width, lens.height), (640, 360));
     }
 
     // -- crop ---------------------------------------------------------------
@@ -4907,7 +5460,7 @@ mod tests {
         assert!(!graph.contains("[0:a:1]"));
         assert!(graph.contains("[0:a:5]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume=2.0[track1]"));
         assert!(graph.contains("amix=inputs=2:normalize=0[mixed]"));
-        assert!(graph.contains("[mixed]loudnorm=I=-16:TP=-1.5:LRA=11,volume=0.8[aout]"));
+        assert!(graph.contains("[mixed]aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000,volume=0.8[aout]"));
         assert_eq!(value_after(&args, "-map"), Some("0:v:0"));
         assert!(!has(&args, "-af"));
     }
@@ -5130,6 +5683,137 @@ mod tests {
         assert!(
             run_version(&found).is_some(),
             "the winner must actually run: a zero-byte WinGet alias must never be accepted"
+        );
+    }
+
+    // --- A timeline of clips ---
+
+    fn planned(path: &str, start: f64, end: f64, tracks: usize) -> PlannedClip {
+        PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks, sample_aspect: 1.0 }
+    }
+
+    fn timeline() -> Vec<PlannedClip> {
+        vec![
+            planned("C:\\clips\\a.mp4", 0.0, 10.0, 1),
+            planned("C:\\clips\\b.mp4", 5.0, 8.0, 1),
+        ]
+    }
+
+    fn timeline_job() -> ExportJob {
+        let mut j = job(QualityPreset::Balanced);
+        j.in_point = 0.0;
+        j.out_point = 13.0;
+        j
+    }
+
+    #[test]
+    fn a_timeline_reads_each_clip_and_joins_them_in_one_graph() {
+        let clips = timeline();
+        let args = build_args_with_clips(&timeline_job(), "libx264", true, 1920, 1080, 30.0, None, Some(&clips));
+        let inputs: Vec<&String> = args.iter().filter(|a| a.as_str() == "-i").collect();
+        assert_eq!(inputs.len(), 2);
+        let graph = value_after(&args, "-filter_complex").expect("a timeline needs a filter graph");
+        assert!(graph.contains("concat=n=2:v=1:a=1[sv][sa0]"), "{graph}");
+        assert!(graph.contains(";[sv]null[vout]"), "{graph}");
+        assert!(graph.contains("[sa0]anull[aout]"), "{graph}");
+        assert!(!has(&args, "-vf") && !has(&args, "-af"), "-vf and -af cannot reach a graph output: {args:?}");
+        let maps: Vec<&str> = args.iter().enumerate()
+            .filter(|(_, a)| a.as_str() == "-map")
+            .map(|(i, _)| args[i + 1].as_str())
+            .collect();
+        assert_eq!(maps, ["[vout]", "[aout]"]);
+    }
+
+    #[test]
+    fn a_timeline_trim_drops_the_footage_outside_it() {
+        let mut j = timeline_job();
+        j.in_point = 9.0;
+        j.out_point = 12.0;
+        let args = build_args_with_clips(&j, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("concat=n=2"), "{graph}");
+        // a.mp4 from 9 to 10, then b.mp4 from 5 to 7.
+        assert_eq!(&args[args.iter().position(|a| a == "-ss").unwrap()..][..6], ["-ss", "9.000", "-t", "1.000", "-i", "C:\\clips\\a.mp4"]);
+        assert!(args.windows(6).any(|w| w == ["-ss", "5.000", "-t", "2.000", "-i", "C:\\clips\\b.mp4"]));
+    }
+
+    #[test]
+    fn a_timeline_runs_the_same_picture_and_sound_filters_after_the_join() {
+        let mut j = timeline_job();
+        j.speed = 2.0;
+        j.volume = 1.5;
+        j.reverse = true;
+        let args = build_args_with_clips(&j, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains(";[sv]setpts=PTS/2.0,reverse[vout]"), "{graph}");
+        assert!(graph.contains("[sa0]atempo=2.0,volume=1.5,areverse[aout]"), "{graph}");
+    }
+
+    #[test]
+    fn a_timeline_mix_reads_the_joined_tracks() {
+        let mut j = timeline_job();
+        j.audio_tracks = vec![
+            AudioTrackEdit { index: 0, volume: 1.0, mute: false },
+            AudioTrackEdit { index: 1, volume: 1.0, mute: true },
+            AudioTrackEdit { index: 2, volume: 0.5, mute: false },
+        ];
+        let clips = vec![planned("a.mkv", 0.0, 4.0, 3), planned("b.mp4", 0.0, 2.0, 1)];
+        let mut job6 = j.clone();
+        job6.out_point = 6.0;
+        let args = build_args_with_clips(&job6, "libx264", true, 1920, 1080, 30.0, None, Some(&clips));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("concat=n=2:v=1:a=2[sv][sa0][sa2]"), "{graph}");
+        assert!(graph.contains("[sa0]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume=1.0[track0]"), "{graph}");
+        assert!(graph.contains("[sa2]aresample"), "{graph}");
+        assert!(!graph.contains("[sa1]"), "a muted track is not carried out of the join: {graph}");
+        assert!(graph.contains("anullsrc"), "b.mp4 has no third track: {graph}");
+    }
+
+    #[test]
+    fn a_muted_timeline_carries_no_sound_out_of_the_join() {
+        let mut j = timeline_job();
+        j.mute = true;
+        let args = build_args_with_clips(&j, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("concat=n=2:v=1:a=0[sv]"), "{graph}");
+        assert!(!args.iter().any(|a| a == "[aout]"));
+    }
+
+    #[test]
+    fn a_timeline_gif_and_audio_export_join_only_what_they_use() {
+        let mut gif = timeline_job();
+        gif.format = ExportFormat::Gif;
+        gif.output = "C:\\clips\\out.gif".to_string();
+        let args = build_args_with_clips(&gif, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("concat=n=2:v=1:a=0[sv];[sv]"), "{graph}");
+        assert!(graph.contains("palettegen"), "{graph}");
+
+        let mut audio = timeline_job();
+        audio.format = ExportFormat::M4a;
+        audio.output = "C:\\clips\\out.m4a".to_string();
+        let args = build_args_with_clips(&audio, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        let graph = value_after(&args, "-filter_complex").unwrap();
+        assert!(graph.contains("concat=n=2:v=0:a=1[sa0]"), "{graph}");
+        assert!(!graph.contains("scale="), "{graph}");
+        assert_eq!(value_after(&args, "-map"), Some("[aout]"));
+    }
+
+    #[test]
+    fn a_timeline_is_never_stream_copied() {
+        let mut j = timeline_job();
+        j.lossless = true;
+        let args = build_args_with_clips(&j, "libx264", true, 1920, 1080, 30.0, None, Some(&timeline()));
+        assert!(!args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(has(&args, "-filter_complex"));
+    }
+
+    #[test]
+    fn one_file_without_clips_builds_what_it_always_built() {
+        let j = job(QualityPreset::Balanced);
+        assert_eq!(
+            build_args(&j, "libx264", true, 1920, 1080, 30.0, None),
+            build_args_with_clips(&j, "libx264", true, 1920, 1080, 30.0, None, None)
         );
     }
 }

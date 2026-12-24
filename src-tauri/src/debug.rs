@@ -176,6 +176,7 @@ fn diagnose(encoder: &str) -> (bool, String, String) {
         ramp: Vec::new(),
         orientation: ffmpeg::Orientation::default(),
         crop: None,
+        lens: None,
         mute: false,
         reverse: false,
         normalize: false,
@@ -188,6 +189,7 @@ fn diagnose(encoder: &str) -> (bool, String, String) {
         output_height: None,
         video_kbps: None,
         effects: ffmpeg::Effects::default(),
+        clips: Vec::new(),
     };
     job.effects.contrast = Some(1.1);
 

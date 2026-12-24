@@ -4,13 +4,16 @@
 import { defaultEffects } from './effects';
 import { afterPatch, beforePatch, clearHistory } from './history';
 import { forgetLoudness } from './loudness';
+import { remapEdit, remapFrame, timelineMedia, wholeClip } from './sequence';
 import {
   AUDIO_FORMATS,
   NO_ORIENTATION,
   DEFAULT_SETTINGS,
   defaultFormatFor,
+  isTurned,
   type AppSettings,
   type AudioTrackSettings,
+  type Clip,
   type EditState,
   type ExportFormat,
   type MediaInfo,
@@ -49,6 +52,7 @@ export const settings: AppSettings = { ...DEFAULT_SETTINGS };
 
 export const edit: EditState = {
   media: null,
+  clips: [],
   src: null,
   inPoint: 0,
   outPoint: 0,
@@ -70,6 +74,9 @@ export const edit: EditState = {
   lossless: false,
   effects: defaultEffects(),
 };
+
+/** Goes up each time a file is opened, so a view can tell a new file from a changed timeline. */
+export let openedFiles = 0;
 
 export const ui: UiState = {
   ffmpegAvailable: true,
@@ -144,6 +151,7 @@ function dropFilmstrip(): void {
 // A new file starts from the saved settings, except where the user changed quality or fit
 // size by hand this session.
 export function loadMedia(media: MediaInfo, src: string): void {
+  openedFiles += 1;
   forgetLoudness();
   // Straight Object.assign below, not patchEdit, so nothing else clears the stack - and the
   // previous clip's trim points mean nothing against a different file's length anyway.
@@ -158,6 +166,7 @@ export function loadMedia(media: MediaInfo, src: string): void {
 
   Object.assign(edit, {
     media,
+    clips: [wholeClip(media, 1)],
     src,
     inPoint: 0,
     outPoint: media.duration,
@@ -186,6 +195,36 @@ export function loadMedia(media: MediaInfo, src: string): void {
     filmstrip: [],
   } satisfies Partial<UiState>);
   notify();
+}
+
+/** A new clip order, recorded for undo like any other edit. The trim, the speed curve and the
+ *  keyframes move with the footage they were set on. */
+export function setClips(clips: Clip[]): void {
+  if (clips.length === 0 || !edit.media) return;
+  const media = timelineMedia(clips);
+  if (!media) return;
+  const audioTracks = mergedAudioTracks(media, edit.audioTracks);
+  const shown = (m: MediaInfo) =>
+    isTurned(edit.orientation) ? { width: m.height, height: m.width } : { width: m.width, height: m.height };
+  const moved = remapEdit(edit, clips);
+  patchEdit({
+    ...moved,
+    ...remapFrame({ crop: edit.crop, effects: moved.effects }, shown(edit.media), shown(media)),
+    clips,
+    media,
+    audioTracks,
+    // With the last clip that had sound gone, an audio-only export would have nothing in it.
+    ...(edit.audioOnly && !media.hasAudio ? { audioOnly: false, format: defaultFormatFor(media.path) } : {}),
+  });
+}
+
+/** Keeps the mixer settings of tracks that are still there. */
+function mergedAudioTracks(media: MediaInfo, current: AudioTrackSettings[]): AudioTrackSettings[] {
+  const fresh = defaultAudioTracks(media);
+  if (fresh.length === current.length && fresh.every((track, i) => track.index === current[i].index)) {
+    return current;
+  }
+  return fresh.map((track) => current.find((old) => old.index === track.index) ?? track);
 }
 
 function defaultAudioTracks(media: MediaInfo): AudioTrackSettings[] {

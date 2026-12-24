@@ -1,7 +1,9 @@
+import { fitInside, isPlain } from './sequence';
 import { edit, patchEdit, patchUi, subscribe, ui } from './state';
 import { frameHeight, frameWidth, isTurned } from './types';
 import { videoElement } from './player';
 import type { Rect } from './types';
+import { lensFrameBox, showsFlatView } from './lensview';
 
 interface Box {
   left: number;
@@ -33,6 +35,8 @@ let markOutline!: HTMLElement;
 let markLabel!: HTMLElement;
 
 let working: Rect = { x: 0, y: 0, w: 0, h: 0 };
+/** The frame the working rectangle was drawn on. */
+let workingFrame = '';
 let aspect: number | null = null;
 
 let dragHandle: string | null = null;
@@ -73,7 +77,7 @@ export function initCrop(): void {
   new ResizeObserver(() => {
     if (ui.cropping) drawRect();
     drawMark();
-  }).observe(videoElement());
+  }).observe(stageElement());
 
   // Before metadata contentBox() falls back to ffprobe's shape, wrong on anamorphic footage.
   videoElement().addEventListener('loadedmetadata', () => {
@@ -90,8 +94,9 @@ export function isCropping(): boolean {
 }
 
 export function enterCrop(): void {
-  if (!edit.media || ui.cropping) return;
+  if (!edit.media || ui.cropping || edit.effects.on.distortion) return;
   working = edit.crop ? { ...edit.crop } : fullFrame();
+  workingFrame = frameKey();
   aspect = null;
   markActiveChip();
   patchUi({ cropping: true });
@@ -121,7 +126,21 @@ export function toggleCrop(): void {
   else enterCrop();
 }
 
+function frameKey(): string {
+  return `${frameWidth(edit)}x${frameHeight(edit)} ${isTurned(edit.orientation)}`;
+}
+
 function syncVisibility(): void {
+  if (ui.cropping && edit.effects.on.distortion) {
+    cancelCrop();
+    return;
+  }
+  // A turn, or a joined clip that changed the frame, leaves the rectangle meaning nothing.
+  if (ui.cropping && workingFrame !== frameKey()) {
+    working = fullFrame();
+    workingFrame = frameKey();
+    if (aspect !== null) working = fitAspect(working, aspect);
+  }
   layer.hidden = !ui.cropping;
   if (ui.cropping) drawRect();
   drawMark();
@@ -142,6 +161,9 @@ export interface FrameGeometry {
 
 /** Null while there is no media, or before the element has been laid out. */
 export function frameGeometry(host: HTMLElement): FrameGeometry | null {
+  // The flat view replaces the frame: the overlays sit on it, measured in its output pixels.
+  if (showsFlatView()) return lensFrameBox(host);
+
   const box = contentBox(host);
   if (!box) return null;
 
@@ -206,7 +228,7 @@ function buildMark(): void {
 
 function drawMark(): void {
   const crop = edit.crop;
-  const show = crop !== null && edit.media !== null && !ui.cropping;
+  const show = crop !== null && edit.media !== null && !ui.cropping && !edit.effects.on.distortion;
   // Unhidden before measuring: display:none reports a zero rect.
   markLayer.hidden = !show;
   if (!crop || !show) return;
@@ -264,10 +286,26 @@ function coversFrame(r: Rect): boolean {
   return r.x <= 1 && r.y <= 1 && r.w >= frameWidth(edit) - 1 && r.h >= frameHeight(edit) - 1;
 }
 
+function stageElement(): HTMLElement {
+  const stage = videoElement().parentElement;
+  if (!stage) throw new Error('FlipperClipper: the video has no stage to sit in');
+  return stage;
+}
+
+/** Where the decoded picture sits in the frame before the turn: all of it, except on a joined
+ *  timeline, where the export fits a clip of another shape inside with black bars. */
+export function pictureInFrame(): Rect {
+  const frame = { width: edit.media?.width ?? 0, height: edit.media?.height ?? 0 };
+  const video = videoElement();
+  const { videoWidth: width, videoHeight: height } = video;
+  if (isPlain(edit.clips) || width <= 0 || height <= 0) return { x: 0, y: 0, w: frame.width, h: frame.height };
+  return fitInside({ width, height }, frame);
+}
+
 // Letterbox math uses videoWidth/videoHeight - ffprobe's stored dimensions ignore sample
 // aspect, so on anamorphic footage every crop comes out offset. The rect itself stays in
 // frameWidth(edit)/height, which is the space ffmpeg's crop filter takes.
-function contentBox(host: HTMLElement): Box | null {
+export function contentBox(host: HTMLElement): Box | null {
   const media = edit.media;
   if (!media || frameWidth(edit) <= 0 || frameHeight(edit) <= 0) return null;
 
@@ -277,9 +315,11 @@ function contentBox(host: HTMLElement): Box | null {
   const stageRect = stage ? stage.getBoundingClientRect() : layerRect;
   if (stageRect.width <= 0 || stageRect.height <= 0) return null;
 
-  // Both are 0 until metadata arrives, and crop mode can be entered in that window.
-  const decodedWidth = video.videoWidth > 0 ? video.videoWidth : frameWidth(edit);
-  const decodedHeight = video.videoHeight > 0 ? video.videoHeight : frameHeight(edit);
+  // Both are 0 until metadata arrives, and crop mode can be entered in that window. A joined
+  // timeline is measured by its own frame, which the clip on show may not fill.
+  const decoded = isPlain(edit.clips) && video.videoWidth > 0 && video.videoHeight > 0;
+  const decodedWidth = decoded ? video.videoWidth : media.width;
+  const decodedHeight = decoded ? video.videoHeight : media.height;
   // The turn is a CSS transform on the element, so its own rect is the box AFTER the transform
   // and tells us nothing about where the picture inside it landed. The picture is worked out
   // from the stage and the turned aspect instead, which is true however the turn is achieved.

@@ -115,7 +115,7 @@ async fn download_to(
                 let _ = fs::remove_file(&part);
                 if e.is_timeout() {
                     return Err(format!(
-                        "The download stalled: nothing arrived for {} seconds.                          Check your internet connection, then try again.",
+                        "The download stalled: nothing arrived for {} seconds. Check your internet connection, then try again.",
                         STALL_TIMEOUT.as_secs()
                     ));
                 }
@@ -155,7 +155,7 @@ async fn download_to(
         if written != total {
             let _ = fs::remove_file(&part);
             return Err(format!(
-                "The download stopped early — got {} bytes of the {} it should have.                  The incomplete file has been deleted; please try again.",
+                "The download stopped early — got {} bytes of the {} it should have. The incomplete file has been deleted; please try again.",
                 written, total
             ));
         }

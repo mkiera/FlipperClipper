@@ -30,6 +30,9 @@ const MAX_STEPS = 200;
 /** What undo restores. Everything else on EditState is either the file itself or an output
  *  setting, and neither belongs in an edit history. */
 const TRACKED = [
+  // The clips and the timeline they make change together, and an undo has to put back both.
+  'clips',
+  'media',
   'inPoint',
   'outPoint',
   'speed',
@@ -109,7 +112,9 @@ export function afterPatch(): void {
   future = [];
 
   const now = performance.now();
-  const merged = past.length > 0 && keys === lastKeys && now - lastPushedAt < MERGE_MS;
+  // A split or a removal is a step of its own however quickly the next one follows.
+  const clipEdit = keys.split(',').includes('clips');
+  const merged = past.length > 0 && !clipEdit && keys === lastKeys && now - lastPushedAt < MERGE_MS;
   lastPushedAt = now;
   lastKeys = keys;
   // Merging keeps the OLDER entry, which is where the gesture started.

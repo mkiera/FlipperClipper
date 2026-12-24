@@ -15,9 +15,12 @@ import {
 import { edit, patchEdit, patchUi, refresh, rememberQuality, rememberTargetMb, settings, subscribe, ui } from './state';
 import { currentTime, onTime, onTrackLevels, togglePlay, trackPreviewStatus } from './player';
 import { toggleCrop } from './crop';
+import { lensJob } from './lens';
 import { enabledIds, toEffectsJob } from './effects';
 import { toggleEffectsPanel } from './effectspanel';
 import { ensureMeasured } from './loudness';
+import { outputTimeAt } from './ramp';
+import { isPlain, timelineKey, toPieces } from './sequence';
 import { recordError } from './devpanel';
 import { initMixerWindowResize, nextFrame, pinWorkspace, type MixerWindowResize } from './mixer-window';
 import {
@@ -28,11 +31,15 @@ import {
   VIDEO_KBPS_MIN,
   VOLUME_MAX,
   defaultFormatFor,
+  frameHeight,
+  frameWidth,
   losslessEligible,
   outputDuration,
   shortEdge,
+  type AudioTrackInfo,
   type ExportFormat,
   type ExportJob,
+  type LensJob,
   type QualityPreset,
 } from './types';
 
@@ -91,7 +98,9 @@ let audioTrackStatus!: HTMLElement;
 let audioTracksToggle!: HTMLButtonElement;
 let audioTracksCount!: HTMLElement;
 let audioTracksOpen = false;
-let audioTrackMedia: typeof edit.media = null;
+// The track list rather than the media: a clip edit makes a new timeline with the same tracks,
+// and that must not close the mixer.
+let audioTrackMedia: AudioTrackInfo[] | null = null;
 let mixerWindowResize: MixerWindowResize | null = null;
 let audioTracksTransition = false;
 let audioOnlyBtn!: HTMLButtonElement;
@@ -243,9 +252,9 @@ export function initControls(controlsDeps: ControlsDeps): void {
   });
 
   fitMbInput.addEventListener('change', () => {
-    const raw = Number(fitMbInput.value);
+    const raw = typedNumber(fitMbInput);
     // The bounds export.rs validates, enforced here so a typo is fixed at the input.
-    const clamped = Number.isFinite(raw) ? clamp(raw, 0.5, 10_000) : settings.defaultTargetMb;
+    const clamped = raw === null ? edit.targetMb : clamp(raw, 0.5, 10_000);
     fitMbInput.value = String(clamped);
     rememberTargetMb(clamped);
     patchEdit({ targetMb: clamped });
@@ -261,10 +270,8 @@ export function initControls(controlsDeps: ControlsDeps): void {
   });
 
   bitrateInput.addEventListener('change', () => {
-    const raw = Number(bitrateInput.value);
-    const clamped = Number.isFinite(raw)
-      ? Math.round(clamp(raw, VIDEO_KBPS_MIN, VIDEO_KBPS_MAX))
-      : manualKbps;
+    const raw = typedNumber(bitrateInput);
+    const clamped = raw === null ? manualKbps : Math.round(clamp(raw, VIDEO_KBPS_MIN, VIDEO_KBPS_MAX));
     bitrateInput.value = String(clamped);
     manualKbps = clamped;
     patchEdit({ videoKbps: clamped });
@@ -307,13 +314,21 @@ ${failure.detail}` : failure.message);
   render();
 }
 
+/** The gain normalising would apply, for the preview. Several clips are measured as the one
+ *  timeline they make. */
+function measureTimeline(): void {
+  if (!edit.media) return;
+  const clips = isPlain(edit.clips) ? null : toPieces(edit.clips);
+  void ensureMeasured(edit.media.path, refresh, edit.audioTracks, clips);
+}
+
 /** Exported because N in shortcuts.ts toggles it too. */
 export function toggleNormalize(): void {
   const normalize = !edit.normalize;
   patchEdit({ normalize });
   // The gain is not known until the file has been measured, so the preview reaches its real
   // level a moment after the button lights up.
-  if (normalize && edit.media) void ensureMeasured(edit.media.path, refresh, edit.audioTracks);
+  if (normalize && edit.media) measureTimeline();
 }
 
 export function toggleReverse(): void {
@@ -341,9 +356,9 @@ function toggleAudioOnly(): void {
 }
 
 function renderAudioTracks(): void {
-  if (audioTrackMedia !== edit.media) {
+  if (audioTrackMedia !== (edit.media?.audioTracks ?? null)) {
     const wasOpen = audioTracksOpen;
-    audioTrackMedia = edit.media;
+    audioTrackMedia = edit.media?.audioTracks ?? null;
     audioTracksOpen = false;
     audioTrackLevels.clear();
     if (wasOpen) {
@@ -531,7 +546,7 @@ function updateAudioTrack(index: number, patch: Partial<{ volume: number; mute: 
   patchEdit({
     audioTracks: edit.audioTracks.map((track) => (track.index === index ? next : track)),
   });
-  if (edit.normalize && edit.media) void ensureMeasured(edit.media.path, refresh, edit.audioTracks);
+  if (edit.normalize && edit.media) measureTimeline();
 }
 
 /* --- Rendering --- */
@@ -559,7 +574,7 @@ function render(): void {
   const hasMedia = edit.media !== null;
   const hasAudio = edit.media?.hasAudio ?? false;
 
-  if (edit.normalize && edit.media) void ensureMeasured(edit.media.path, refresh, edit.audioTracks);
+  if (edit.normalize && edit.media) measureTimeline();
 
   // Corrected here, not in the handlers: loadMedia can arrive holding a remembered 'fit'.
   if (edit.quality === 'fit' && !fitAllowed(edit.format)) {
@@ -590,8 +605,11 @@ function render(): void {
   reverseBtn.disabled = !hasMedia;
   reverseBtn.classList.toggle('active', edit.reverse);
 
-  cropBtn.disabled = !hasMedia;
-  cropBtn.classList.toggle('active', ui.cropping || edit.crop !== null);
+  // Distortion reshapes the frame the crop would be drawn on, so it takes the crop's place.
+  const distorted = edit.effects.on.distortion;
+  cropBtn.disabled = !hasMedia || distorted;
+  cropBtn.title = distorted ? 'Crop is off while the Distortion effect is on' : 'Crop (C)';
+  cropBtn.classList.toggle('active', ui.cropping || (edit.crop !== null && !distorted));
 
   const effectCount = enabledIds(edit.effects).length;
   effectsBtn.disabled = !hasMedia;
@@ -676,7 +694,7 @@ function render(): void {
 
 function renderTime(t: number): void {
   const total = outputDuration(edit);
-  const position = edit.speed > 0 ? (t - edit.inPoint) / edit.speed : 0;
+  const position = outputTimeAt(edit, t);
   timeLabel.textContent = `${formatTime(clamp(position, 0, total))} / ${formatTime(total)}`;
 }
 
@@ -695,11 +713,13 @@ function formatTime(seconds: number): string {
 function estimateSignature(): string {
   const crop = edit.crop;
   return [
-    edit.media?.path ?? '',
+    timelineKey(edit.clips) || (edit.media?.path ?? ''),
     edit.inPoint,
     edit.outPoint,
     edit.speed,
+    edit.ramp.map((point) => `${point.t}:${point.speed}`).join(','),
     crop ? `${crop.x},${crop.y},${crop.w},${crop.h}` : '',
+    distortionJob() ? JSON.stringify(distortionJob()) : '',
     edit.mute,
     edit.reverse,
     edit.volume,
@@ -782,6 +802,11 @@ export function closeExportPopover(): boolean {
   return true;
 }
 
+function distortionJob(): LensJob | null {
+  if (!edit.effects.on.distortion) return null;
+  return lensJob(edit.effects.settings.distortion, frameWidth(edit), frameHeight(edit));
+}
+
 function buildJob(input: string, output: string): ExportJob {
   return {
     input,
@@ -791,7 +816,8 @@ function buildJob(input: string, output: string): ExportJob {
     speed: edit.speed,
     ramp: edit.ramp,
     orientation: edit.orientation,
-    crop: edit.crop,
+    crop: edit.effects.on.distortion ? null : edit.crop,
+    lens: edit.audioOnly ? null : distortionJob(),
     mute: edit.mute,
     reverse: edit.reverse,
     normalize: edit.normalize,
@@ -804,6 +830,7 @@ function buildJob(input: string, output: string): ExportJob {
     videoKbps: edit.audioOnly || edit.quality === 'fit' ? null : edit.videoKbps,
     lossless: edit.lossless && losslessEligible(edit),
     effects: toEffectsJob(edit.effects, edit.audioOnly),
+    clips: isPlain(edit.clips) ? [] : toPieces(edit.clips),
   };
 }
 
@@ -1025,6 +1052,13 @@ export function describe(error: unknown): string {
   if (typeof error === 'string') return error;
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/** A cleared box reads as '', and Number('') is 0, which would clamp to the smallest value. */
+function typedNumber(input: HTMLInputElement): number | null {
+  const text = input.value.trim();
+  const value = Number(text);
+  return text === '' || !Number.isFinite(value) ? null : value;
 }
 
 function clamp(value: number, low: number, high: number): number {

@@ -6,6 +6,7 @@ mod export;
 mod export_output;
 mod ffmpeg_install;
 pub mod ramp;
+pub mod sequence;
 mod settings;
 mod sysutil;
 mod updater;
@@ -65,6 +66,7 @@ pub fn run() {
             // Startup is the one moment nothing in these folders is in use.
             ffmpeg_install::sweep_leftovers(app.handle());
             updater::clear_updates_dir(app.handle());
+            std::thread::spawn(sysutil::clear_old_temp);
             Ok(())
         })
         // Closing the window ends the process, and a running ffmpeg is a child Windows does
@@ -89,6 +91,7 @@ pub fn run() {
             sysutil::probe,
             sysutil::measure_loudness,
             sysutil::make_filmstrip,
+            sysutil::make_clips_filmstrip,
             sysutil::make_preview_proxy,
             sysutil::make_audio_previews,
             sysutil::copy_file_to_clipboard,
@@ -113,6 +116,12 @@ pub fn run() {
             settings::get_settings,
             settings::save_settings,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|_, event| {
+            // Reached by closing the window and by the exit that hands over to an update.
+            if let tauri::RunEvent::Exit = event {
+                sysutil::clear_own_temp();
+            }
+        });
 }

@@ -9,7 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::export_output::{validate_destination, PendingOutput};
-use crate::ffmpeg::{self, Effects, ExportFormat, ExportJob, QualityPreset};
+use crate::ffmpeg::{self, DistortFrom, DistortTo, Effects, ExportFormat, ExportJob, QualityPreset};
 use crate::ramp;
 use crate::settings::EncoderPreference;
 use crate::{AppState, ExportSlot};
@@ -236,7 +236,14 @@ pub fn start_export(app: AppHandle, job: ExportJob, job_id: u64) -> Result<(), S
 
     // The job carries what the user asked for, not what is in the file. Without this probe a
     // clip recorded with the mic off fails on "Stream map '0:a:0' matches no streams".
-    let info = crate::sysutil::probe_media(&job.input)?;
+    // A timeline of clips is described as one source: the largest clip's frame, and the most
+    // audio tracks any clip has.
+    let (clips, info) = if job.clips.is_empty() {
+        (None, crate::sysutil::probe_media(&job.input)?)
+    } else {
+        let (clips, info) = crate::sysutil::plan_clips(&job.clips)?;
+        (Some(clips), info)
+    };
     validate_audio_tracks(&job, info.audio_tracks.len())?;
     if is_audio_format(&job.format) && !info.has_audio {
         return Err("This video has no audio track to export.".to_string());
@@ -252,6 +259,7 @@ pub fn start_export(app: AppHandle, job: ExportJob, job_id: u64) -> Result<(), S
     } else {
         "libx264".to_string()
     };
+    let encoder = ffmpeg::encoder_for(&job, &encoder, info.has_audio, info.width, info.height, info.fps);
     let overlay = match job.effects.text.as_ref() {
         Some(text) => Some(prepare_overlay(&text.text)?),
         None => None,
@@ -276,10 +284,11 @@ pub fn start_export(app: AppHandle, job: ExportJob, job_id: u64) -> Result<(), S
     let mut encoding_job = job.clone();
     let (mut command, pending_output) = prepare_export(
         &mut encoding_job,
-        &encoder,
+        encoder,
         &info,
         overlay.as_ref(),
         commands.as_deref(),
+        clips.as_deref(),
     )?;
 
     // The probe and the encoder test runs above can take seconds, and Cancel is live throughout.
@@ -350,9 +359,10 @@ fn prepare_export(
     info: &ffmpeg::MediaInfo,
     overlay: Option<&(PathBuf, PathBuf)>,
     work_dir: Option<&Path>,
+    clips: Option<&[crate::sequence::PlannedClip]>,
 ) -> Result<(Command, PendingOutput), String> {
     let pending_output = PendingOutput::new(job)?;
-    let args = ffmpeg::build_args(
+    let args = ffmpeg::build_args_with_clips(
         job,
         encoder,
         info.has_audio,
@@ -360,9 +370,14 @@ fn prepare_export(
         info.height,
         info.fps,
         overlay.map(|(_, font)| font.as_path()),
+        clips,
     );
     if !fits_command_line(&args) {
-        return Err("This edit has too many keyframes to export. Remove some and try again.".to_string());
+        return Err(if clips.is_some() {
+            "This edit is too long to export in one go. Remove some clips or keyframes and try again.".to_string()
+        } else {
+            "This edit has too many keyframes to export. Remove some and try again.".to_string()
+        });
     }
     let mut command = ffmpeg::hidden_command("ffmpeg");
     command.args(&args);
@@ -592,6 +607,16 @@ fn validate(job: &ExportJob) -> Result<(), String> {
 
     validate_destination(Path::new(&job.input), Path::new(&job.output))?;
 
+    if !job.clips.is_empty() {
+        crate::sequence::validate_clips(&job.clips)?;
+        if job.lossless {
+            return Err("Joining clips re-encodes them, so a timeline of clips cannot be exported losslessly.".to_string());
+        }
+        for clip in &job.clips {
+            validate_destination(Path::new(&clip.path), Path::new(&job.output))?;
+        }
+    }
+
     match Path::new(&job.output).parent() {
         None => return Err("The export path is not a file path.".to_string()),
         Some(dir) if dir.as_os_str().is_empty() => {}
@@ -609,6 +634,31 @@ fn validate(job: &ExportJob) -> Result<(), String> {
         // the rectangle back inside the frame.
         if crop.w <= 0 || crop.h <= 0 {
             return Err("The crop rectangle is empty.".to_string());
+        }
+    }
+
+    if let Some(lens) = job.lens {
+        let finite = [
+            lens.cx, lens.cy, lens.r, lens.lens_fov, lens.in_h_fov, lens.in_v_fov, lens.yaw, lens.pitch,
+            lens.roll, lens.h_fov, lens.v_fov,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite {
+            return Err("The Distortion settings are not usable.".to_string());
+        }
+        if lens.from == DistortFrom::Fisheye && (lens.r < 1.0 || !(1.0..=360.0).contains(&lens.lens_fov)) {
+            return Err("The fisheye lens circle is not usable.".to_string());
+        }
+        if lens.from == DistortFrom::Normal
+            && (!(1.0..180.0).contains(&lens.in_h_fov) || !(1.0..180.0).contains(&lens.in_v_fov))
+        {
+            return Err("The source's field must be between 1 and 179 degrees.".to_string());
+        }
+        // A normal view's tangent plane cannot reach 180 degrees; the curved views go round.
+        let most = if lens.to == DistortTo::Normal { 179.9 } else { 360.0 };
+        if !(1.0..=most).contains(&lens.h_fov) || !(1.0..=most).contains(&lens.v_fov) {
+            return Err("The Distortion view's field is out of range.".to_string());
         }
     }
 
@@ -934,6 +984,7 @@ mod tests {
             ramp: Vec::new(),
             orientation: ffmpeg::Orientation::default(),
             crop: None,
+            lens: None,
             mute: false,
             reverse: false,
             normalize: false,
@@ -946,6 +997,7 @@ mod tests {
             output_height: None,
             video_kbps: None,
             effects: Effects::default(),
+            clips: Vec::new(),
         }
     }
 
