@@ -178,8 +178,9 @@ export function initSettings(): Promise<void> {
   });
 
   targetMbInput.addEventListener('change', () => {
-    const raw = Number(targetMbInput.value);
-    const clamped = Number.isFinite(raw) ? clamp(raw, 0.5, 10_000) : DEFAULT_SETTINGS.defaultTargetMb;
+    // A cleared box keeps the size it had: Number('') is 0, which would clamp to the smallest.
+    const raw = targetMbInput.value.trim() === '' ? NaN : Number(targetMbInput.value);
+    const clamped = Number.isFinite(raw) ? clamp(raw, 0.5, 10_000) : settings.defaultTargetMb;
     targetMbInput.value = String(clamped);
     settings.defaultTargetMb = clamped;
     void persist();

@@ -28,7 +28,7 @@ import {
 import { initClipLane } from './cliplane';
 import { appendClips, byFileName, isPlain, MAX_CLIPS, timelineKey, toPieces } from './sequence';
 import type { MediaInfo } from './types';
-import { initTimeline } from './timeline';
+import { initTimeline, resetZoom } from './timeline';
 import { initCrop } from './crop';
 import { initLensView } from './lensview';
 import { initKeyLane } from './keylane';
@@ -194,7 +194,11 @@ async function addClips(paths: string[]): Promise<void> {
   }
   if (!edit.media) return;
   const room = MAX_CLIPS - edit.clips.length;
-  if (added.length > 0) setClips(appendClips(edit.clips, added));
+  if (added.length > 0) {
+    setClips(appendClips(edit.clips, added));
+    // New clips land at the end, which a zoomed-in timeline would not show.
+    resetZoom();
+  }
   if (failed.length > 0) {
     showToast(`${failed.length === 1 ? 'One file' : `${failed.length} files`} could not be added: not a video FlipperClipper can read.`, [], true);
   } else if (added.length > room) {

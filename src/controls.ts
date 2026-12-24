@@ -19,6 +19,7 @@ import { lensJob } from './lens';
 import { enabledIds, toEffectsJob } from './effects';
 import { toggleEffectsPanel } from './effectspanel';
 import { ensureMeasured } from './loudness';
+import { outputTimeAt } from './ramp';
 import { isPlain, timelineKey, toPieces } from './sequence';
 import { recordError } from './devpanel';
 import { initMixerWindowResize, nextFrame, pinWorkspace, type MixerWindowResize } from './mixer-window';
@@ -251,9 +252,9 @@ export function initControls(controlsDeps: ControlsDeps): void {
   });
 
   fitMbInput.addEventListener('change', () => {
-    const raw = Number(fitMbInput.value);
+    const raw = typedNumber(fitMbInput);
     // The bounds export.rs validates, enforced here so a typo is fixed at the input.
-    const clamped = Number.isFinite(raw) ? clamp(raw, 0.5, 10_000) : settings.defaultTargetMb;
+    const clamped = raw === null ? edit.targetMb : clamp(raw, 0.5, 10_000);
     fitMbInput.value = String(clamped);
     rememberTargetMb(clamped);
     patchEdit({ targetMb: clamped });
@@ -269,10 +270,8 @@ export function initControls(controlsDeps: ControlsDeps): void {
   });
 
   bitrateInput.addEventListener('change', () => {
-    const raw = Number(bitrateInput.value);
-    const clamped = Number.isFinite(raw)
-      ? Math.round(clamp(raw, VIDEO_KBPS_MIN, VIDEO_KBPS_MAX))
-      : manualKbps;
+    const raw = typedNumber(bitrateInput);
+    const clamped = raw === null ? manualKbps : Math.round(clamp(raw, VIDEO_KBPS_MIN, VIDEO_KBPS_MAX));
     bitrateInput.value = String(clamped);
     manualKbps = clamped;
     patchEdit({ videoKbps: clamped });
@@ -695,7 +694,7 @@ function render(): void {
 
 function renderTime(t: number): void {
   const total = outputDuration(edit);
-  const position = edit.speed > 0 ? (t - edit.inPoint) / edit.speed : 0;
+  const position = outputTimeAt(edit, t);
   timeLabel.textContent = `${formatTime(clamp(position, 0, total))} / ${formatTime(total)}`;
 }
 
@@ -718,6 +717,7 @@ function estimateSignature(): string {
     edit.inPoint,
     edit.outPoint,
     edit.speed,
+    edit.ramp.map((point) => `${point.t}:${point.speed}`).join(','),
     crop ? `${crop.x},${crop.y},${crop.w},${crop.h}` : '',
     distortionJob() ? JSON.stringify(distortionJob()) : '',
     edit.mute,
@@ -1052,6 +1052,13 @@ export function describe(error: unknown): string {
   if (typeof error === 'string') return error;
   if (error instanceof Error) return error.message;
   return String(error);
+}
+
+/** A cleared box reads as '', and Number('') is 0, which would clamp to the smallest value. */
+function typedNumber(input: HTMLInputElement): number | null {
+  const text = input.value.trim();
+  const value = Number(text);
+  return text === '' || !Number.isFinite(value) ? null : value;
 }
 
 function clamp(value: number, low: number, high: number): number {

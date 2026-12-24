@@ -4,12 +4,13 @@
 import { defaultEffects } from './effects';
 import { afterPatch, beforePatch, clearHistory } from './history';
 import { forgetLoudness } from './loudness';
-import { remapEdit, timelineMedia, wholeClip } from './sequence';
+import { remapEdit, remapFrame, timelineMedia, wholeClip } from './sequence';
 import {
   AUDIO_FORMATS,
   NO_ORIENTATION,
   DEFAULT_SETTINGS,
   defaultFormatFor,
+  isTurned,
   type AppSettings,
   type AudioTrackSettings,
   type Clip,
@@ -73,6 +74,9 @@ export const edit: EditState = {
   lossless: false,
   effects: defaultEffects(),
 };
+
+/** Goes up each time a file is opened, so a view can tell a new file from a changed timeline. */
+export let openedFiles = 0;
 
 export const ui: UiState = {
   ffmpegAvailable: true,
@@ -147,6 +151,7 @@ function dropFilmstrip(): void {
 // A new file starts from the saved settings, except where the user changed quality or fit
 // size by hand this session.
 export function loadMedia(media: MediaInfo, src: string): void {
+  openedFiles += 1;
   forgetLoudness();
   // Straight Object.assign below, not patchEdit, so nothing else clears the stack - and the
   // previous clip's trim points mean nothing against a different file's length anyway.
@@ -199,11 +204,17 @@ export function setClips(clips: Clip[]): void {
   const media = timelineMedia(clips);
   if (!media) return;
   const audioTracks = mergedAudioTracks(media, edit.audioTracks);
+  const shown = (m: MediaInfo) =>
+    isTurned(edit.orientation) ? { width: m.height, height: m.width } : { width: m.width, height: m.height };
+  const moved = remapEdit(edit, clips);
   patchEdit({
-    ...remapEdit(edit, clips),
+    ...moved,
+    ...remapFrame({ crop: edit.crop, effects: moved.effects }, shown(edit.media), shown(media)),
     clips,
     media,
     audioTracks,
+    // With the last clip that had sound gone, an audio-only export would have nothing in it.
+    ...(edit.audioOnly && !media.hasAudio ? { audioOnly: false, format: defaultFormatFor(media.path) } : {}),
   });
 }
 

@@ -112,7 +112,9 @@ export function afterPatch(): void {
   future = [];
 
   const now = performance.now();
-  const merged = past.length > 0 && keys === lastKeys && now - lastPushedAt < MERGE_MS;
+  // A split or a removal is a step of its own however quickly the next one follows.
+  const clipEdit = keys.split(',').includes('clips');
+  const merged = past.length > 0 && !clipEdit && keys === lastKeys && now - lastPushedAt < MERGE_MS;
   lastPushedAt = now;
   lastKeys = keys;
   // Merging keeps the OLDER entry, which is where the gesture started.

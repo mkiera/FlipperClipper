@@ -12,11 +12,12 @@
  * reason nothing is drawn, and no filter is set, while every effect is switched off.
  */
 
-import { frameGeometry } from './crop';
+import { contentBox, frameGeometry, pictureInFrame } from './crop';
 import { lensOutputSize } from './lens';
 import { currentLens, lensCanvas, showsFlatView } from './lensview';
 import { KEYED_IDS, activeAt, blurPixels, cssFilterFor, dialAt, effectKeys, hasEffect, rgba } from './effects';
 import { currentTime, onTime, videoElement } from './player';
+import { outputTimeAt } from './ramp';
 import { blockSize, clampRegion, sourceBounds, stateAt, withEdit } from './redact';
 import {
   keyTolerance,
@@ -26,6 +27,7 @@ import {
   selectedRedaction,
   updateRedaction,
 } from './redactedit';
+import { isPlain } from './sequence';
 import { edit, subscribe, ui } from './state';
 import { frameHeight, frameWidth, outputDuration } from './types';
 import type { RedactItem, RedactRegion } from './types';
@@ -73,7 +75,9 @@ export function initOverlay(): void {
   blurAmount = el<HTMLElement>('fx-blur-amount') as unknown as SVGFEGaussianBlurElement;
 
   const video = videoElement();
-  new ResizeObserver(render).observe(video);
+  // The stage, not the video: a turned or fitted video has a size of its own and would not
+  // report the window changing.
+  new ResizeObserver(render).observe(stage);
   // Before metadata arrives the element reports no dimensions, so the geometry is wrong.
   video.addEventListener('loadedmetadata', render);
 
@@ -150,6 +154,9 @@ export function render(): void {
  * or the transform spins a stage-shaped box and the picture inside it hangs off the top and
  * bottom. Sized H by W and turned, it lands back on exactly W by H.
  *
+ * On a joined timeline the element is the timeline's frame rather than the stage, so a clip of
+ * another shape shows the bars the export gives it.
+ *
  * crop.ts does not read this. It works the picture out from the stage and the turned aspect,
  * because a transformed element's own rect is the box after the transform and says nothing
  * about where the picture inside it went.
@@ -157,21 +164,25 @@ export function render(): void {
 function applyTurn(video: HTMLVideoElement): void {
   const { rotate, flipH, flipV } = edit.orientation;
   const turned = rotate === 90 || rotate === 270;
+  const joined = edit.media !== null && !isPlain(edit.clips);
+  const frame = joined ? contentBox(stage) : null;
+  video.style.background = joined ? '#000' : '';
 
-  if (!turned) {
+  if (!turned && !frame) {
     video.style.removeProperty('width');
     video.style.removeProperty('height');
     video.style.removeProperty('left');
     video.style.removeProperty('top');
     video.style.removeProperty('position');
   } else {
-    const box = stage.getBoundingClientRect();
+    const { width, height } = frame ?? stage.getBoundingClientRect();
+    const [w, h] = turned ? [height, width] : [width, height];
     Object.assign(video.style, {
       position: 'absolute',
-      width: `${box.height}px`,
-      height: `${box.width}px`,
-      left: `${(box.width - box.height) / 2}px`,
-      top: `${(box.height - box.width) / 2}px`,
+      width: `${w}px`,
+      height: `${h}px`,
+      left: `${(frame?.left ?? 0) + (width - w) / 2}px`,
+      top: `${(frame?.top ?? 0) + (height - h) / 2}px`,
     });
   }
 
@@ -220,9 +231,8 @@ function renderFade(): void {
   }
 
   // A reversed clip plays from the out point back, so its output position counts the other way.
-  const t = currentTime();
-  const raw = edit.reverse ? edit.outPoint - t : t - edit.inPoint;
-  const position = Math.min(Math.max(raw / edit.speed, 0), total);
+  const forward = outputTimeAt(edit, currentTime());
+  const position = Math.min(Math.max(edit.reverse ? total - forward : forward, 0), total);
 
   let visible = 1;
   if (inSeconds > 0 && position < inSeconds) visible = Math.min(visible, position / inSeconds);
@@ -389,7 +399,10 @@ function drawPixelate(
     wctx.translate(frameWidth(edit) / 2, frameHeight(edit) / 2);
     wctx.scale(flipH ? -1 : 1, flipV ? -1 : 1);
     wctx.rotate((rotate * Math.PI) / 180);
-    wctx.drawImage(video, -media.width / 2, -media.height / 2, media.width, media.height);
+    const picture = pictureInFrame();
+    wctx.fillStyle = '#000';
+    wctx.fillRect(-media.width / 2, -media.height / 2, media.width, media.height);
+    wctx.drawImage(video, picture.x - media.width / 2, picture.y - media.height / 2, picture.w, picture.h);
   }
   wctx.filter = 'none';
 

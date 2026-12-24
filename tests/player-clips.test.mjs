@@ -75,7 +75,8 @@ async function harness() {
   };
   real.ramp = await module('ramp', {});
   real.types = await module('types', { './ramp': real.ramp });
-  real.sequence = await module('sequence', { './types': real.types });
+  real.redact = await module('redact', {});
+  real.sequence = await module('sequence', { './types': real.types, './ramp': real.ramp, './redact': real.redact });
 
   const listeners = new Set();
   const edit = {
@@ -97,13 +98,15 @@ async function harness() {
     }, { context });
     return m;
   };
+  const ui = { playing: false };
   const notify = () => {
     for (const l of [...listeners]) l();
   };
   const player = await module('player', {
     './state': synthetic({
       edit,
-      patchUi: () => {},
+      ui,
+      patchUi: (patch) => Object.assign(ui, patch),
       refresh: () => {},
       subscribe: (l) => {
         listeners.add(l);
@@ -133,7 +136,7 @@ async function harness() {
   const video = new FakeVideo();
   api.initPlayer(video);
   api.setClipUrl((path) => `asset:${path}`);
-  return { api, video, edit, notify, seq: real.sequence.namespace };
+  return { api, video, edit, ui, notify, seq: real.sequence.namespace };
 }
 
 const media = (path, duration) => ({ path, duration, fps: 30, audioTracks: [], hasAudio: false, sizeBytes: 0 });
@@ -211,4 +214,22 @@ test('playback carries on from one file into the next', async () => {
   settle(run.video);
   assert.equal(run.video.paused, false, 'the next file plays on');
   assert.equal(run.api.currentTime(), 10);
+});
+
+test('Space while the next file loads pauses instead of playing on', async () => {
+  const run = await harness();
+  const clips = [{ id: 1, media: A, start: 0, end: 10 }, { id: 2, media: B, start: 0, end: 6 }];
+  run.edit.clips = clips;
+  run.edit.media = run.seq.timelineMedia(clips);
+  run.api.loadSource('asset:a.mp4');
+  setTimeline(run, clips);
+  settle(run.video);
+  run.api.play();
+  run.ui.playing = true;
+  run.api.seek(12);
+  assert.equal(run.video.src, 'asset:b.mp4');
+  run.api.togglePlay();
+  settle(run.video);
+  assert.equal(run.video.paused, true);
+  assert.equal(run.ui.playing, false, 'the button shows it stopped');
 });
