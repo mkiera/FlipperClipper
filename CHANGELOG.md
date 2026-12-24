@@ -8,6 +8,7 @@
 - Clips with stretched pixels, such as DVD video, are no longer squashed when they are joined.
 - Splitting, moving or removing a clip keeps the timeline zoom, and playback runs through a split without a stutter.
 - Space pauses while the next clip is loading, and the audio tracks no longer repeat a moment at a cut.
+- The cross on the last clip works across its whole width. The trim handle covered its right half.
 - Each split and each removed clip is its own undo step, however quickly they follow each other.
 - Removing the last clip that has sound turns Audio only off, so the video can still be exported.
 - Normalize brings a clip that starts with silence up to the full level. A quiet clip with three seconds or more of silence at the start came out about 20 dB too quiet.

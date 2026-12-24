@@ -1695,6 +1695,9 @@ select option:disabled {
 }
 
 .tl-clip-remove {
+  /* Above the trim handles: the end handle's 20px grab area covers half of the last cross. */
+  position: relative;
+  z-index: 4;
   display: inline-flex;
   flex: none;
   align-items: center;
