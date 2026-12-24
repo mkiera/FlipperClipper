@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.4.0-beta.2 - 2026-12-24
+
 - With clips of different shapes on one timeline, the crop, the redactions, the text and the Distortion effect sit in the preview where the export puts them. Each clip shows the black bars it is exported with.
 - Adding or removing a clip that changes the size of the joined video keeps the crop, the redactions and the lens circle on the same part of the picture.
 - Removing the clip that a trim point is in no longer brings back footage that was trimmed off the other clips.
