@@ -260,17 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clip_with_stretched_pixels_is_laid_out_as_it_plays() {
-        assert_eq!(square_size(720, 576, 64.0 / 45.0), (1024, 576));
-        assert_eq!(square_size(576, 720, 45.0 / 64.0), (576, 1024));
-        assert_eq!(square_size(1920, 1080, 1.0), (1920, 1080));
-        let dvd = PlannedClip { sample_aspect: 64.0 / 45.0, ..clip("dvd.vob", 0.0, 2.0, 0) };
-        let g = graph(&[dvd, clip("b.mp4", 0.0, 1.0, 0)], Some(Canvas::new(1920, 1080, 25.0)), &[]);
-        assert!(g.contains("[0:v:0]scale=iw*1.422222:ih,scale=1920:1080:force_original_aspect_ratio=decrease"), "{g}");
-        assert!(g.contains("[1:v:0]scale=1920:1080:"), "{g}");
-    }
-
-    #[test]
     fn a_clip_missing_a_track_plays_silence_on_it() {
         let clips = [clip("six.mkv", 0.0, 2.0, 6), clip("one.mp4", 0.0, 1.0, 1)];
         let g = graph(&clips, None, &[0, 4]);

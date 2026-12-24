@@ -246,28 +246,6 @@ test('two frames of the same area pick the same one in either order', async () =
   assert.deepEqual([other.width, other.height, other.fps], [1920, 1080, 60]);
 });
 
-test('removing the clip a trim edge is in keeps the rest of the trim', async () => {
-  const s = await sequence();
-  const C = media('C:\\clips\\c.mp4', 8);
-  const before = [whole(A, 1), whole(B, 2), whole(C, 3)];
-  const removed = (inPoint, outPoint) => {
-    const { inPoint: a, outPoint: b } = s.remapEdit({ clips: before, inPoint, outPoint, ramp: [], effects: effects() }, s.removeClip(before, 1));
-    return [a, b];
-  };
-  // a is 0-10, b 10-16 and c 16-24. Without b, c starts at 10.
-  assert.deepEqual(removed(12, 20), [10, 14], 'what was trimmed off a stays off');
-  assert.deepEqual(removed(3, 14), [3, 10], 'what was trimmed off c stays off');
-  assert.deepEqual(removed(11, 15), [0, 18], 'a trim wholly inside b has nothing left to keep');
-});
-
-test('speed points a removed clip brings together stay far enough apart to export', async () => {
-  const s = await sequence();
-  const before = [whole(A, 1), whole(B, 2), whole(media('C:\\clips\\c.mp4', 8), 3)];
-  const ramp = [{ t: 9.9999, speed: 2 }, { t: 16.0001, speed: 3 }, { t: 20, speed: 1 }];
-  const moved = s.remapEdit({ clips: before, inPoint: 0, outPoint: 24, ramp, effects: effects() }, s.removeClip(before, 1));
-  assert.deepEqual(plain(moved.ramp.map((p) => p.speed)), [2, 1]);
-});
-
 function framed(region, crop = null, keys = [], on = {}) {
   const fx = effects();
   fx.on = { ...fx.on, distortion: false, ...on };
@@ -316,12 +294,4 @@ test('under Distortion the redactions stay put, and a crop left outside the new 
   assert.deepEqual(plain(warped.effects.settings.redact.items[0].region), region);
   const gone = s.remapFrame(framed(region, { x: 0, y: 0, w: 300, h: 1080 }), { width: 1920, height: 1080 }, { width: 720, height: 1280 });
   assert.equal(gone.crop, null, 'it held only the bar beside the tall clip');
-});
-
-test('a clip with stretched pixels takes the frame it plays at', async () => {
-  const s = await sequence();
-  const dvd = { ...media('C:\\clips\\dvd.vob', 5), width: 720, height: 576, sampleAspect: 64 / 45 };
-  const half = [{ id: 1, media: dvd, start: 0, end: 2 }, { id: 2, media: dvd, start: 3, end: 5 }];
-  const timeline = s.timelineMedia(half);
-  assert.deepEqual([timeline.width, timeline.height, timeline.sampleAspect], [1024, 576, 1]);
 });

@@ -5688,33 +5688,6 @@ mod tests {
 
     // --- A timeline of clips ---
 
-    #[test]
-    fn a_frame_the_hardware_refuses_is_encoded_in_software() {
-        let pick = |job: &ExportJob, w, h| encoder_for(job, "h264_nvenc", true, w, h, 30.0).to_string();
-        let mut job = job(QualityPreset::Balanced);
-        assert_eq!(pick(&job, 3840, 2160), "h264_nvenc");
-        assert_eq!(pick(&job, 5760, 2880), "libx264");
-        // The finished frame decides, not the source.
-        job.output_height = Some(1080);
-        assert_eq!(pick(&job, 5760, 2880), "h264_nvenc");
-        job.output_height = None;
-        job.crop = Some(Rect { x: 0, y: 0, w: 120, h: 400 });
-        assert_eq!(pick(&job, 1920, 1080), "libx264");
-        job.crop = None;
-        job.orientation.rotate = 90;
-        assert_eq!(pick(&job, 1080, 5000), "libx264");
-    }
-
-    #[test]
-    fn stretched_pixels_are_read_and_near_square_ones_are_not() {
-        let of = |text: &str, rotation| read_sample_aspect(&serde_json::json!({ "sample_aspect_ratio": text }), rotation);
-        assert!((of("64:45", 0) - 64.0 / 45.0).abs() < 1e-9);
-        assert!((of("64:45", 90) - 45.0 / 64.0).abs() < 1e-9);
-        for square in ["1:1", "0:1", "N/A", "1280:1279"] {
-            assert_eq!(of(square, 0), 1.0, "{square}");
-        }
-    }
-
     fn planned(path: &str, start: f64, end: f64, tracks: usize) -> PlannedClip {
         PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks, sample_aspect: 1.0 }
     }

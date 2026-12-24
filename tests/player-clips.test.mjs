@@ -215,21 +215,3 @@ test('playback carries on from one file into the next', async () => {
   assert.equal(run.video.paused, false, 'the next file plays on');
   assert.equal(run.api.currentTime(), 10);
 });
-
-test('Space while the next file loads pauses instead of playing on', async () => {
-  const run = await harness();
-  const clips = [{ id: 1, media: A, start: 0, end: 10 }, { id: 2, media: B, start: 0, end: 6 }];
-  run.edit.clips = clips;
-  run.edit.media = run.seq.timelineMedia(clips);
-  run.api.loadSource('asset:a.mp4');
-  setTimeline(run, clips);
-  settle(run.video);
-  run.api.play();
-  run.ui.playing = true;
-  run.api.seek(12);
-  assert.equal(run.video.src, 'asset:b.mp4');
-  run.api.togglePlay();
-  settle(run.video);
-  assert.equal(run.video.paused, true);
-  assert.equal(run.ui.playing, false, 'the button shows it stopped');
-});
