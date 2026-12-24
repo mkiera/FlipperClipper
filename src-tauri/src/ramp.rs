@@ -35,6 +35,12 @@ pub const RAMP_EPSILON: f64 = 0.001;
 /// glide is not heard as a staircase.
 pub const AUDIO_STEP_SECONDS: f64 = 0.5;
 
+/// How much earlier than its command a tempo change lands in rubberband: it works on a buffer,
+/// and the new tempo applies to what is already in it. Measured with a marked source at 0.055 to
+/// 0.06 s for 44.1, 48 and 96 kHz. Uncorrected, a curve starting at 0.05x put the sound after it
+/// 1.1 s ahead of the picture.
+const RUBBERBAND_LEAD_SECONDS: f64 = 0.055;
+
 /// The most points a curve may carry. Each one nests another `if()` into the setpts
 /// expression, and an expression ffmpeg cannot parse fails the export rather than the point.
 pub const MAX_POINTS: usize = 24;
@@ -250,7 +256,7 @@ pub fn audio_stages(segments: &[Segment], step: f64) -> Option<Vec<String>> {
     // What the fixed stages carry. Dividing by the floor is what lifts the driven stage off 1.
     let fixed = lo / AUDIO_DRIVEN_FLOOR;
 
-    let commands = tempo_commands(segments, step, "atempo@ramp", fixed)?;
+    let commands = tempo_commands(segments, step, "atempo@ramp", fixed, 0.0)?;
     let initial = first_tempo(&commands)?;
 
     // The driven stage goes ahead of the fixed ones, on the audio at its original rate. Behind
@@ -274,11 +280,11 @@ pub fn audio_stages(segments: &[Segment], step: f64) -> Option<Vec<String>> {
 /// went in. That is the whole reason to prefer it, and it is also why MAX_AUDIO_SPAN does not
 /// apply here - the span that atempo cannot follow is one rubberband does not notice.
 ///
-/// Measured against a marked source: every ramp tested landed within 0.16 s of the length the
-/// curve predicts, except one starting at the slowest speed the slider allows, which came out
-/// 0.85 s short. apad and atrim in ffmpeg.rs still put the total right.
+/// Each command goes out RUBBERBAND_LEAD_SECONDS late. Measured on a curve from 0.05x to 1x, the
+/// sound is then within 0.1 s of the picture after the curve and 0.3 s inside it. apad and atrim
+/// in ffmpeg.rs still put the total right.
 pub fn rubberband_stages(segments: &[Segment], step: f64) -> Option<Vec<String>> {
-    let commands = tempo_commands(segments, step, "rubberband@ramp", 1.0)?;
+    let commands = tempo_commands(segments, step, "rubberband@ramp", 1.0, RUBBERBAND_LEAD_SECONDS)?;
     let initial = first_tempo(&commands)?;
     Some(vec![
         format!("asendcmd=c='{}'", commands.join(";")),
@@ -287,12 +293,14 @@ pub fn rubberband_stages(segments: &[Segment], step: f64) -> Option<Vec<String>>
 }
 
 /// The tempo the curve asks for at each step, as asendcmd lines. `divisor` is what the fixed
-/// stages carry, so the caller that has none passes 1.
+/// stages carry, so the caller that has none passes 1. `delay` moves every command but the one
+/// at the start, which the filter is built with anyway.
 fn tempo_commands(
     segments: &[Segment],
     step: f64,
     target: &str,
     divisor: f64,
+    delay: f64,
 ) -> Option<Vec<String>> {
     if divisor <= 0.0 {
         return None;
@@ -301,7 +309,7 @@ fn tempo_commands(
     let mut push = |at: f64, speed: f64| {
         commands.push(format!(
             "{} {} tempo {}",
-            num(at.max(0.0)),
+            num(if at > 0.0 { at + delay } else { 0.0 }),
             target,
             num(speed / divisor)
         ));
@@ -602,6 +610,18 @@ mod tests {
         for t in &tempos {
             assert!(*t >= 0.01 && *t <= 100.0, "{t} is outside rubberband's range");
         }
+    }
+
+    #[test]
+    fn rubberband_commands_go_out_late_by_the_filters_lead() {
+        let segs = segments(&points(&[(0.0, 0.1), (4.0, 1.0)]), 1.0, 0.0, 6.0);
+        let times = |stage: &str| -> Vec<f64> {
+            commands_in(stage).iter().map(|c| c.split(' ').next().unwrap().parse().unwrap()).collect()
+        };
+        let rubberband = times(&rubberband_stages(&segs, 1.0).unwrap()[0]);
+        let atempo = times(&audio_stages(&segs, 1.0).unwrap()[0]);
+        assert_eq!(atempo, [0.0, 1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(rubberband, [0.0, 1.055, 2.055, 3.055, 4.055]);
     }
 
     /// The span atempo cannot follow is one rubberband does not notice, so the whole of the

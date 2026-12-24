@@ -544,6 +544,33 @@ fn normalising_lifts_a_quiet_clip_toward_the_target() {
     assert!(after < -6.0, "{after:.1} dBFS is hotter than the target allows");
 }
 
+/// loudnorm on its own leaves this one 20 dB short: it meets three seconds of digital silence
+/// and never catches up with the quiet sound after them.
+#[test]
+fn normalising_reaches_the_target_after_a_silent_start_at_an_ordinary_sample_rate() {
+    if ffmpeg_missing() {
+        return;
+    }
+    let source = ensure_fixture(
+        "silent-start.mp4",
+        &[
+            "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=16",
+            "-f", "lavfi", "-i", "anoisesrc=color=pink:duration=16:amplitude=0.05:seed=3,volume='if(lt(t,4),0,1)':eval=frame",
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest",
+        ],
+    );
+    let mut j = job(&source, "silent-start-normalised.mp4");
+    j.in_point = 0.0;
+    j.out_point = 16.0;
+    j.normalize = true;
+    let out = run_export(&j, 320, 180, 30.0, true);
+    let samples = decoded_mono_samples(&out);
+    let rate = ffprobe(&["-select_streams", "a:0", "-show_entries", "stream=sample_rate", "-of", "csv=p=0"], &out);
+    assert_eq!(rate.trim(), "48000");
+    let sound = 20.0 * rms(&samples[samples.len() / 2..]).log10();
+    assert!(sound > -24.0, "the sound after the silence came out at {sound:.1} dBFS");
+}
+
 #[test]
 fn the_volume_trim_applies_on_top_of_the_normalised_level() {
     if ffmpeg_missing() {
@@ -1294,7 +1321,7 @@ fn the_size_estimate_follows_the_turn() {
 // --- A timeline of clips ---
 
 fn planned(path: &Path, start: f64, end: f64, tracks: usize) -> PlannedClip {
-    PlannedClip { path: path.to_string_lossy().into_owned(), start, end, audio_tracks: tracks }
+    PlannedClip { path: path.to_string_lossy().into_owned(), start, end, audio_tracks: tracks, sample_aspect: 1.0 }
 }
 
 fn clips_job(clips: &[PlannedClip], name: &str) -> ExportJob {

@@ -34,6 +34,8 @@ pub struct MediaInfo {
     pub height: i64,
     pub fps: f64,
     pub rotation: i64,
+    /// Width over height of one stored pixel, as shown after the rotation. 1 for square pixels.
+    pub sample_aspect: f64,
     pub has_audio: bool,
     pub video_codec: String,
     pub audio_codec: Option<String>,
@@ -653,6 +655,19 @@ pub(crate) const LOUDNORM: &str = "loudnorm=I=-16:TP=-1.5:LRA=11";
 /// measured loudness into one fixed gain.
 pub(crate) const LOUDNORM_TARGET_LUFS: f64 = -16.0;
 
+/// The normalising chain. loudnorm fed three seconds of digital silence waits for sound at no
+/// gain and then climbs by half a decibel a second, which left a quiet clip 20 dB under the
+/// target. Noise near -100 dBFS under those seconds, with a threshold below it, starts it
+/// properly. It hands on 192 kHz whatever it was given: left alone that makes a WAV four times
+/// the size, and an AAC at 96 kHz that spends its bitrate on what nobody hears.
+fn normalize_filters() -> [String; 3] {
+    [
+        "aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)'".to_string(),
+        format!("{LOUDNORM}:measured_thresh=-99"),
+        "aresample=48000".to_string(),
+    ]
+}
+
 /// The filters that carry a speed curve through the audio.
 ///
 /// rubberband takes the whole of the app's speed range in one stage, so the curve drives it
@@ -683,7 +698,7 @@ fn audio_filters(job: &ExportJob) -> Vec<String> {
         atempo_chain(job.speed)
     };
     if job.normalize {
-        parts.push(LOUDNORM.to_string());
+        parts.extend(normalize_filters());
     }
     if (job.volume - 1.0).abs() > 1e-9 {
         parts.push(format!("volume={}", fmt_num(job.volume)));
@@ -1670,6 +1685,31 @@ enum EncoderFamily {
     Amf,
 }
 
+/// The frame sizes every hardware H.264 encoder takes. NVENC refuses a side over 4096, and one
+/// under about 146 on an RTX 2080.
+const HARDWARE_SIDES: std::ops::RangeInclusive<i64> = 160..=4096;
+
+/// The encoder for this job: the one asked for, or software when the finished frame is a size
+/// the hardware refuses, which would fail the export.
+pub fn encoder_for<'a>(
+    job: &ExportJob,
+    encoder: &'a str,
+    has_audio: bool,
+    width: i64,
+    height: i64,
+    fps: f64,
+) -> &'a str {
+    let (width, height) = turned_size(job, width, height);
+    let (width, height) = cropped_size(job, width, height);
+    let fit_kbps = fit_video_kbps(job, has_audio && !job.mute);
+    let (_, width, height) = scale_step(job, width, height, fps, fit_kbps);
+    if HARDWARE_SIDES.contains(&width) && HARDWARE_SIDES.contains(&height) {
+        encoder
+    } else {
+        "libx264"
+    }
+}
+
 /// Appends a run of literal flags. Exists only so the assembly below reads as
 /// the flag matrix it is instead of a wall of `.to_string()`.
 fn push_all(args: &mut Vec<String>, items: &[&str]) {
@@ -2393,6 +2433,25 @@ fn parse_rational(text: Option<&Value>) -> Option<f64> {
     }
 }
 
+/// ffprobe's "64:45". Within 2% of square counts as square: scaled exports carry ratios such as
+/// 1280:1279, which nobody means as a stretch.
+fn read_sample_aspect(stream: &Value, rotation: i64) -> f64 {
+    let aspect = stream
+        .get("sample_aspect_ratio")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.split_once(':'))
+        .and_then(|(num, den)| Some((num.parse::<f64>().ok()?, den.parse::<f64>().ok()?)))
+        .filter(|(num, den)| *num > 0.0 && *den > 0.0)
+        .map_or(1.0, |(num, den)| num / den);
+    if (aspect - 1.0).abs() < 0.02 {
+        1.0
+    } else if rotation == 90 || rotation == 270 {
+        1.0 / aspect
+    } else {
+        aspect
+    }
+}
+
 /// Modern files carry it in the video stream's Display Matrix side data, older MOV files only
 /// in the `rotate` tag. The two use opposite signs for the same physical rotation, which does
 /// not matter here: the only consumer is the 90/270 dimension swap.
@@ -2494,6 +2553,7 @@ pub fn parse_probe(json: &str, path: &str, size_bytes: u64) -> Result<MediaInfo,
         height,
         fps,
         rotation,
+        sample_aspect: read_sample_aspect(video, rotation),
         has_audio: !audio_tracks.is_empty(),
         video_codec: video
             .get("codec_name")
@@ -3859,7 +3919,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("loudnorm=I=-16:TP=-1.5:LRA=11")
+            Some("aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000")
         );
 
         // atempo first, so loudnorm measures the audio at the speed it will be heard at.
@@ -3867,7 +3927,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("atempo=2.0,loudnorm=I=-16:TP=-1.5:LRA=11")
+            Some("atempo=2.0,aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000")
         );
 
         // The pair the UI actually produces: normalise to a known level, then trim from it.
@@ -3876,7 +3936,7 @@ mod tests {
         let args = build_args(&j, "libx264", true, 1920, 1080, 30.0, None);
         assert_eq!(
             value_after(&args, "-af"),
-            Some("loudnorm=I=-16:TP=-1.5:LRA=11,volume=0.5")
+            Some("aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000,volume=0.5")
         );
     }
 
@@ -5400,7 +5460,7 @@ mod tests {
         assert!(!graph.contains("[0:a:1]"));
         assert!(graph.contains("[0:a:5]aresample=async=1:first_pts=0,aformat=channel_layouts=stereo,volume=2.0[track1]"));
         assert!(graph.contains("amix=inputs=2:normalize=0[mixed]"));
-        assert!(graph.contains("[mixed]loudnorm=I=-16:TP=-1.5:LRA=11,volume=0.8[aout]"));
+        assert!(graph.contains("[mixed]aeval='val(ch)+0.00004*(random(ch)-0.5)':c=same:enable='lt(t,3.2)',loudnorm=I=-16:TP=-1.5:LRA=11:measured_thresh=-99,aresample=48000,volume=0.8[aout]"));
         assert_eq!(value_after(&args, "-map"), Some("0:v:0"));
         assert!(!has(&args, "-af"));
     }
@@ -5628,8 +5688,35 @@ mod tests {
 
     // --- A timeline of clips ---
 
+    #[test]
+    fn a_frame_the_hardware_refuses_is_encoded_in_software() {
+        let pick = |job: &ExportJob, w, h| encoder_for(job, "h264_nvenc", true, w, h, 30.0).to_string();
+        let mut job = job(QualityPreset::Balanced);
+        assert_eq!(pick(&job, 3840, 2160), "h264_nvenc");
+        assert_eq!(pick(&job, 5760, 2880), "libx264");
+        // The finished frame decides, not the source.
+        job.output_height = Some(1080);
+        assert_eq!(pick(&job, 5760, 2880), "h264_nvenc");
+        job.output_height = None;
+        job.crop = Some(Rect { x: 0, y: 0, w: 120, h: 400 });
+        assert_eq!(pick(&job, 1920, 1080), "libx264");
+        job.crop = None;
+        job.orientation.rotate = 90;
+        assert_eq!(pick(&job, 1080, 5000), "libx264");
+    }
+
+    #[test]
+    fn stretched_pixels_are_read_and_near_square_ones_are_not() {
+        let of = |text: &str, rotation| read_sample_aspect(&serde_json::json!({ "sample_aspect_ratio": text }), rotation);
+        assert!((of("64:45", 0) - 64.0 / 45.0).abs() < 1e-9);
+        assert!((of("64:45", 90) - 45.0 / 64.0).abs() < 1e-9);
+        for square in ["1:1", "0:1", "N/A", "1280:1279"] {
+            assert_eq!(of(square, 0), 1.0, "{square}");
+        }
+    }
+
     fn planned(path: &str, start: f64, end: f64, tracks: usize) -> PlannedClip {
-        PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks }
+        PlannedClip { path: path.to_string(), start, end, audio_tracks: tracks, sample_aspect: 1.0 }
     }
 
     fn timeline() -> Vec<PlannedClip> {
